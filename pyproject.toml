@@ -9,6 +9,7 @@ description = "Convert SVG text into pen-plotter hatch-filled outlines, built on
 requires-python = ">=3.10"
 dependencies = [
     "vpype>=1.14",
+    "vpype-occult>=0.4",
     "vsketch>=1.0",
     "uharfbuzz>=0.40",
     "fonttools>=4.50",
@@ -27,6 +28,7 @@ dev = [
 [project.scripts]
 fonthatch = "fonthatch.cli.standalone:main"
 fonthatch-gui = "fonthatch.gui.sketch:launch"
+fonthatch-web = "fonthatch.web.server:launch"
 
 [project.entry-points."vpype.plugins"]
 fonthatch = "fonthatch.cli.vpype_plugin:fonthatch"
@@ -34,3 +36,6 @@ fonthatch-write = "fonthatch.cli.vpype_plugin:fonthatch_write"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"fonthatch.web" = ["static/*"]

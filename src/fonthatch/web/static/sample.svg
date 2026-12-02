@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+     width="210mm" height="148mm" viewBox="0 0 210 148">
+  <g id="layer1" inkscape:groupmode="layer" inkscape:label="Waves">
+    <g fill="none" stroke="#6b7c74" stroke-width="0.3">
+      <path d="M0 26 C 30 16, 60 36, 90 26 S 150 16, 210 26"/>
+      <path d="M0 34 C 30 24, 60 44, 90 34 S 150 24, 210 34"/>
+      <path d="M0 42 C 30 32, 60 52, 90 42 S 150 32, 210 42"/>
+      <path d="M0 50 C 30 40, 60 60, 90 50 S 150 40, 210 50"/>
+      <path d="M0 58 C 30 48, 60 68, 90 58 S 150 48, 210 58"/>
+      <path d="M0 66 C 30 56, 60 76, 90 66 S 150 56, 210 66"/>
+    </g>
+    <rect x="8" y="8" width="194" height="132" fill="none" stroke="#17201c" stroke-width="0.4"/>
+  </g>
+  <g id="layer2" inkscape:groupmode="layer" inkscape:label="Title">
+    <text x="20" y="66" font-family="Georgia, 'Times New Roman', serif" font-weight="bold" font-size="40">Hatch</text>
+  </g>
+  <g id="layer3" inkscape:groupmode="layer" inkscape:label="Shapes">
+    <circle cx="176" cy="46" r="15" fill="#2743d6"/>
+    <path d="M172 84 l5.3 10.8 11.9 1.7 -8.6 8.4 2 11.8 -10.6 -5.6 -10.6 5.6 2 -11.8 -8.6 -8.4 11.9 -1.7z" fill="#f2b705"/>
+  </g>
+  <g id="layer4" inkscape:groupmode="layer" inkscape:label="Caption">
+    <text x="20" y="96" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="9">Pen plotter lettering,</text>
+    <text x="20" y="108" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="9">one stroke at a time.</text>
+  </g>
+</svg>

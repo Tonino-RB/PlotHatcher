@@ -21,8 +21,10 @@ import vpype_cli
 
 from ..core.hatch import ContourMode, FillType, HatchParams
 from ..core.layers import add_text_hatched_layers
+from ..core.occlusion import OccultParams, OccultUnavailable, apply_occlusion
 from ..core.pipeline import extract_glyph_outlines
 from ..core.render import RenderMode, RenderParams
+from .standalone import _color
 from ..core.accents import marked_font_names, unmark_font_name
 from ..core.svg_output import write_svg
 
@@ -127,6 +129,54 @@ from ..core.svg_output import write_svg
     show_default=True,
     help="centerline: pen straddles the true outline. outer: pen's outer edge traces it (offset inward by pen-width/2).",
 )
+@click.option(
+    "--color",
+    default=None,
+    callback=_color,
+    help='Stroke colour of the hatched layers, as #rrggbb (e.g. "#1d2b64"). Default: automatic per-layer colours.',
+)
+@click.option(
+    "--contour-color",
+    default=None,
+    callback=_color,
+    help="Stroke colour of the separate contour layers (--contour-separate-layer). Default: --color.",
+)
+@click.option(
+    "--optimize-travel/--no-optimize-travel",
+    default=True,
+    show_default=True,
+    help="Reorder each layer's strokes so the pen travels less between them. Changes drawing order only.",
+)
+@click.option(
+    "--occult/--no-occult",
+    default=False,
+    show_default=True,
+    help="Hidden-line removal (via the `occult` vpype plugin): treat every glyph as opaque and cut "
+    "whatever is drawn behind it out of the document. Occults across layers unless -i widens it.",
+)
+@click.option(
+    "-i",
+    "--ignore-layers",
+    is_flag=True,
+    default=False,
+    help="Drop layer boundaries when occulting, so a shape also hides whatever it overlaps on its "
+    "own layer, not just on other layers (--occult only).",
+)
+@click.option(
+    "-a",
+    "--across-layers",
+    is_flag=True,
+    default=False,
+    help="Occult across layers only, never within one — what --occult already does on its own, "
+    "and what overrides -i if both are given (--occult only).",
+)
+@click.option(
+    "-k",
+    "--keep-occulted",
+    is_flag=True,
+    default=False,
+    help='Keep what was cut away, on its own "occulted" layer, instead of discarding it (--occult only).',
+)
 @vpype_cli.global_processor
 def fonthatch(
     document: vpype.Document,
@@ -147,9 +197,21 @@ def fonthatch(
     draw_hatch: bool,
     contour_separate_layer: bool,
     contour_mode: str,
+    color: str | None,
+    contour_color: str | None,
+    optimize_travel: bool,
+    occult: bool,
+    ignore_layers: bool,
+    across_layers: bool,
+    keep_occulted: bool,
 ) -> vpype.Document:
     """Isolate SVG <text> into a hidden "text" layer and a hatch-filled (or
-    single-stroke-font-substituted) "hatched" layer."""
+    single-stroke-font-substituted) "hatched" layer.
+
+    With --occult, the "text" layer doubles as an occlusion mask: every glyph
+    is treated as opaque and whatever the upstream `read` put behind it is
+    cut away, so the plotter never draws through the text. The mask itself is
+    left intact and stays hidden — see core/occlusion.py."""
     source = document.property(vpype.METADATA_FIELD_SOURCE)
     if not source:
         raise click.UsageError(
@@ -177,9 +239,24 @@ def fonthatch(
         draw_hatch=draw_hatch,
         contour_separate_layer=contour_separate_layer,
         contour_mode=ContourMode(contour_mode),
+        color=color,
+        contour_color=contour_color,
+        optimize_travel=optimize_travel,
     )
-    add_text_hatched_layers(document, glyph_outlines, params)
-    return document
+    text_id, _hatched_id, _contour_id = add_text_hatched_layers(document, glyph_outlines, params)
+    try:
+        return apply_occlusion(
+            document,
+            OccultParams(
+                enabled=occult,
+                ignore_layers=ignore_layers,
+                across_layers=across_layers,
+                keep_occulted=keep_occulted,
+            ),
+            mask_layer_ids=(text_id,) if text_id is not None else (),
+        )
+    except OccultUnavailable as exc:
+        raise click.UsageError(str(exc)) from exc
 
 
 @click.command()

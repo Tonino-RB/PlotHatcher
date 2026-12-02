@@ -8,24 +8,25 @@ from the font's y-up convention to SVG's y-down convention, and mapped into
 document space through the text block's cumulative transform — all as one
 affine matrix per glyph.
 
-Contours are combined with the even-odd rule (via iterated
-``symmetric_difference``) rather than trusting winding direction, since
-TrueType (clockwise-outer) and PostScript/CFF (counter-clockwise-outer)
-fonts use opposite conventions and simple, non-self-overlapping glyph
-contours give identical results under even-odd and nonzero-winding rules.
+Contours are combined with the nonzero winding rule, as font rasterisers
+do (see ``geometry.combine_contours``): variable fonts routinely keep
+overlapping contours, which an even-odd combination turns into holes.
+Only whether the winding count is zero matters, so TrueType
+(clockwise-outer) and PostScript/CFF (counter-clockwise-outer) conventions,
+and the y-flip applied here, make no difference.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache, reduce
+from functools import lru_cache
 
 import svgelements as se
 from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
-from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 
+from .geometry import combine_contours
 from .shaping import ShapedBlock, ShapedGlyph, ShapedRun
 from .svg_text import TextRun
 
@@ -35,12 +36,22 @@ _CURVE_STEPS = 8
 @dataclass
 class GlyphOutline:
     run: TextRun
+    """A `TextRun` for glyphs from `<text>` elements. `shapes.py`'s
+    `ShapeRun` (one per closed, filled non-text shape) duck-types as one too
+    — every consumer of `.run` outside this module only ever reads
+    `.layer_index`/`.text` off it, both of which `ShapeRun` also provides —
+    so shape outlines can be appended to the same `glyph_outlines` list and
+    flow through the rest of the pipeline (layers.py, compose.py, the GUI's
+    layer picker) unchanged."""
     polygon: BaseGeometry | None
     """None (or empty) for whitespace/marks with no ink."""
-    shaped_run: ShapedRun
-    shaped_glyph: ShapedGlyph
+    shaped_run: ShapedRun | None
+    shaped_glyph: ShapedGlyph | None
     """Carried through so render.py can build Hershey substitute strokes
-    (singleline.py) without re-running shaping for the same glyph."""
+    (singleline.py) without re-running shaping for the same glyph. Both
+    None for a shape outline, which has no font glyph to singleline-
+    substitute — render_glyph_lines returns no lines for those under
+    SINGLELINE mode instead."""
 
 
 @lru_cache(maxsize=None)
@@ -88,22 +99,6 @@ class _FlatteningPen(BasePen):
         self._closePath()
 
 
-def _combine_even_odd(contours: list[list[tuple[float, float]]]) -> BaseGeometry | None:
-    polys = []
-    for contour in contours:
-        try:
-            p = Polygon(contour)
-        except ValueError:
-            continue
-        if not p.is_valid:
-            p = p.buffer(0)
-        if not p.is_empty:
-            polys.append(p)
-    if not polys:
-        return None
-    return reduce(lambda a, b: a.symmetric_difference(b), polys)
-
-
 def _glyph_polygon(glyph_id: int, shaped_run: ShapedRun, shaped_glyph: ShapedGlyph) -> BaseGeometry | None:
     font = shaped_glyph.font or shaped_run.font
     upem = shaped_glyph.upem or shaped_run.upem
@@ -124,7 +119,7 @@ def _glyph_polygon(glyph_id: int, shaped_run: ShapedRun, shaped_glyph: ShapedGly
 
     pen = _FlatteningPen(glyph_set, point_transform)
     glyph_set[glyph_name].draw(pen)
-    return _combine_even_odd(pen.contours)
+    return combine_contours(pen.contours)
 
 
 def extract_outlines(shaped_block: ShapedBlock) -> list[GlyphOutline]:

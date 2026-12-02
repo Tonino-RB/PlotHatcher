@@ -30,31 +30,28 @@ def _text_elements(svg_text: str) -> list[etree._Element]:
     return [el for el in root.iter() if el.tag.endswith("}text")]
 
 
-def test_mixed_svg_hides_original_text_and_adds_visible_hatched_layer():
+def test_mixed_svg_replaces_the_text_with_a_visible_hatched_layer():
     svg_text = process_svg_to_string(
         str(FIXTURES / "mixed.svg"),
         HatchParams(fill_type=FillType.SPIRALING, pen_width=0.35, merge_ends=True),
     )
-    texts = _text_elements(svg_text)
-    assert texts
-    assert all("display:none" in t.get("style", "") for t in texts)
+    assert not _text_elements(svg_text)  # replaced, not hidden alongside
     hatched = _hatched(svg_text)
     assert "display:none" not in hatched.get("style", "")
 
 
-def test_original_text_content_is_preserved_verbatim():
-    """Unlike the old outline-based "text" layer, the original <text>
-    element itself — its real characters, attributes, position — must
-    survive completely unchanged, just hidden."""
+def test_replaced_text_leaves_the_rest_of_the_document_as_it_was():
+    """Only the <text> goes: the stroke-only rect before it is untouched and
+    the hatching takes the text's place in the document order."""
     svg_text = process_svg_to_string(
         str(FIXTURES / "mixed.svg"),
         HatchParams(fill_type=FillType.SPIRALING, pen_width=0.35),
     )
-    (text_el,) = _text_elements(svg_text)
-    assert text_el.text == "Hi O"
-    assert text_el.get("x") == "50"
-    assert text_el.get("y") == "50"
-    assert text_el.get("font-family") == "Arial"
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    children = [etree.QName(el).localname for el in root]
+    assert children == ["rect", "g"]
+    rect = root[0]
+    assert (rect.get("x"), rect.get("fill"), rect.get("stroke"), rect.get("style")) == ("10", "none", "black", None)
 
 
 def test_non_text_content_passes_through_untouched():
@@ -105,13 +102,12 @@ def test_empty_tspan_run_does_not_crash():
     assert list(_hatched(svg_text))
 
 
-def test_singleline_mode_hides_original_text_and_shows_hatched_layer():
+def test_singleline_mode_replaces_the_text_with_a_visible_hatched_layer():
     svg_text = process_svg_to_string(
         str(FIXTURES / "mixed.svg"),
         RenderParams(mode=RenderMode.SINGLELINE, singleline_font="futural"),
     )
-    texts = _text_elements(svg_text)
-    assert texts and all("display:none" in t.get("style", "") for t in texts)
+    assert not _text_elements(svg_text)
     hatched = _hatched(svg_text)
     assert "display:none" not in hatched.get("style", "")
     assert list(hatched)

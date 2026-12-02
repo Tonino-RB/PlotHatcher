@@ -41,14 +41,13 @@ def _text_elements(svg_text: str) -> list[etree._Element]:
 # --- standalone `fonthatch` CLI --------------------------------------------
 
 
-def test_standalone_cli_hides_original_text_and_writes_visible_hatched_layer(tmp_path):
+def test_standalone_cli_replaces_the_text_with_a_visible_hatched_layer(tmp_path):
     out_path = tmp_path / "out.svg"
     result = CliRunner().invoke(standalone_main, [str(FIXTURES / "mixed.svg"), str(out_path)])
     assert result.exit_code == 0, result.output
     assert out_path.exists()
     svg_text = out_path.read_text()
-    texts = _text_elements(svg_text)
-    assert texts and all("display:none" in t.get("style", "") for t in texts)
+    assert not _text_elements(svg_text)
     hatched = _hatched(svg_text)
     assert "display:none" not in hatched.get("style", "")
 
@@ -145,3 +144,32 @@ def test_vpype_plugin_write_refuses_to_overwrite_input(tmp_path):
     with pytest.raises(click.UsageError):
         vpype_cli.execute(f'read "{src}" fonthatch fonthatch-write "{src}"')
     assert src.read_text() == original_contents
+
+
+def test_vpype_plugin_does_not_duplicate_filled_shape_geometry():
+    """The vpype plugin only ever hatches <text> (extract_glyph_outlines,
+    text-only — see pipeline.py) — unlike the standalone CLI/GUI, it has no
+    XML-level "hide the original in place" step, since it works on an
+    already-read vpype.Document, not raw markup. `vpype read` reads a
+    filled shape as ordinary line geometry on its own initiative (it
+    doesn't skip shapes the way it skips <text>), so if the plugin ever
+    also hatched shapes here, the same shape would be plotted twice with no
+    way to hide either copy. Regression guard: every layer already present
+    right after `read` (i.e. not one of fonthatch's own new "text"/"hatched"
+    layers) must come out of the `fonthatch` command with exactly the
+    segment count `read` alone gave it — untouched, not augmented with a
+    second, hatched copy. Compared in-memory (no write/re-read round trip),
+    so there's no risk of an unrelated quantization mismatch across two
+    separate reads masking or faking a real difference."""
+    import vpype
+
+    src = FIXTURES / "shapes.svg"
+    before = vpype_cli.execute(f'read "{src}"')
+    before_counts = {lid: lc.segment_count() for lid, lc in before.layers.items()}
+
+    after = vpype_cli.execute(f'read "{src}" fonthatch')
+
+    for lid, count in before_counts.items():
+        label = after.layers[lid].property(vpype.METADATA_FIELD_NAME)
+        assert label not in ("text", "hatched"), f"layer {lid} unexpectedly renamed to a fonthatch layer"
+        assert after.layers[lid].segment_count() == count

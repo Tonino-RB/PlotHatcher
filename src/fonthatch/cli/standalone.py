@@ -6,9 +6,17 @@ import click
 import vpype
 
 from ..core.hatch import ContourMode, FillType, HatchParams
+from ..core.occlusion import OccultParams, OccultUnavailable
 from ..core.pipeline import process_svg
-from ..core.render import RenderMode, RenderParams
+from ..core.render import RenderMode, RenderParams, normalize_color
 from ..core.accents import marked_font_names, unmark_font_name
+
+
+def _color(ctx, param, value):
+    try:
+        return normalize_color(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
 
 
 def _length(ctx, param, value):
@@ -122,6 +130,56 @@ def _length(ctx, param, value):
     show_default=True,
     help="centerline: pen straddles the true outline. outer: pen's outer edge traces it (offset inward by pen-width/2).",
 )
+@click.option(
+    "--color",
+    default=None,
+    callback=_color,
+    help='Stroke colour of the hatched layers, as #rrggbb (e.g. "#1d2b64"). Default: automatic per-layer colours.',
+)
+@click.option(
+    "--contour-color",
+    default=None,
+    callback=_color,
+    help="Stroke colour of the separate contour layers (--contour-separate-layer). Default: --color.",
+)
+@click.option(
+    "--optimize-travel/--no-optimize-travel",
+    default=True,
+    show_default=True,
+    help="Reorder each layer's strokes so the pen travels less between them. Changes drawing order only.",
+)
+@click.option(
+    "--occult/--no-occult",
+    default=False,
+    show_default=True,
+    help="Hidden-line removal (via the `occult` vpype plugin): treat every glyph as opaque and cut "
+    "whatever is drawn behind it out of the output. Occults across layers unless -i widens it. "
+    "Cutting artwork means turning it into lines first, so this writes a flattened, "
+    "lines-only OUTPUT_SVG instead of the untouched-passthrough one.",
+)
+@click.option(
+    "-i",
+    "--ignore-layers",
+    is_flag=True,
+    default=False,
+    help="Drop layer boundaries when occulting, so a shape also hides whatever it overlaps on its "
+    "own layer, not just on other layers (--occult only).",
+)
+@click.option(
+    "-a",
+    "--across-layers",
+    is_flag=True,
+    default=False,
+    help="Occult across layers only, never within one — what --occult already does on its own, "
+    "and what overrides -i if both are given (--occult only).",
+)
+@click.option(
+    "-k",
+    "--keep-occulted",
+    is_flag=True,
+    default=False,
+    help='Keep what was cut away, on its own "occulted" layer, instead of discarding it (--occult only).',
+)
 def main(
     input_svg,
     output_svg,
@@ -142,13 +200,26 @@ def main(
     draw_hatch,
     contour_separate_layer,
     contour_mode,
+    color,
+    contour_color,
+    optimize_travel,
+    occult,
+    ignore_layers,
+    across_layers,
+    keep_occulted,
 ):
-    """Hide every <text> element in INPUT_SVG in place and, for each of its
-    own top-level layers that has text, add a new hatch-filled (or
-    single-stroke-font-substituted) "<layer> hatched" layer (and, with
-    --contour-separate-layer, a "<layer> contour" one) right after it.
-    Everything else in INPUT_SVG — shapes, styling, other layers, structure —
-    passes through to OUTPUT_SVG completely unchanged."""
+    """Replace every <text> element, and every closed, filled non-text shape
+    (<rect>/<circle>/<ellipse>/<polygon>/<polyline>/<path>), in INPUT_SVG
+    with hatch-filled (or single-stroke-font-substituted — text only, a
+    shape has no font glyph to substitute) pen strokes, inside the same
+    top-level layer (with --contour-separate-layer, the outlines go on a
+    "<layer> contour" layer right after it). Everything else in INPUT_SVG —
+    styling, other layers, structure, any shape left stroke-only
+    (fill:none) — passes through to OUTPUT_SVG completely unchanged.
+
+    --occult is the exception to that last sentence: hiding what sits behind
+    the text means cutting it, and only line geometry can be cut, so an
+    occulted run writes a flattened, lines-only OUTPUT_SVG."""
     params = RenderParams(
         mode=RenderMode(mode),
         hatch=HatchParams(
@@ -169,8 +240,22 @@ def main(
         draw_hatch=draw_hatch,
         contour_separate_layer=contour_separate_layer,
         contour_mode=ContourMode(contour_mode),
+        color=color,
+        contour_color=contour_color,
+        optimize_travel=optimize_travel,
     )
-    process_svg(input_svg, output_svg, params)
+    occult_params = OccultParams(
+        enabled=occult,
+        ignore_layers=ignore_layers,
+        across_layers=across_layers,
+        keep_occulted=keep_occulted,
+    )
+    try:
+        process_svg(input_svg, output_svg, params, occult_params=occult_params)
+    except OccultUnavailable as exc:
+        raise click.UsageError(str(exc)) from exc
+    if occult:
+        click.echo("--occult: output flattened to line geometry so the artwork behind the text could be cut.")
     click.echo(f"Wrote {output_svg}")
 
 

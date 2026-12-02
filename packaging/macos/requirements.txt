@@ -1,0 +1,14 @@
+# What FontHatch.app bundles: the core engine plus the native window.
+# Deliberately not the full pyproject dependency list — vsketch (and the Qt
+# stack it pulls in) is only for the legacy fonthatch-gui, not the app.
+vpype>=1.14
+vpype-occult>=0.4
+uharfbuzz>=0.40
+fonttools>=4.50
+shapely>=2.0
+lxml>=5.0
+matplotlib>=3.8
+click>=8.1
+numpy>=1.24
+pywebview>=5.0
+pyinstaller>=6.6

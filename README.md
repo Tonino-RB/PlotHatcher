@@ -6,14 +6,17 @@ substitutions, built on [vpype](https://github.com/abey79/vpype) and
 
 The input SVG is read and written back as-is — every shape, group, gradient, and the document's
 own layer structure and labels pass through untouched, compatible with files from Inkscape,
-Illustrator, Affinity, and Figma. Only two things change: every original `<text>` element is
-hidden in place (still real, editable text — never converted to outlines), and for each of the
-source file's own top-level layers that has text, a new "`<layer>` hatched" (and, optionally,
-"`<layer>` contour") layer is added right after it, independently toggleable from every other
-layer. In hatch mode, each glyph keeps its true outline while its interior is filled with one of
+Illustrator, Affinity, and Figma. Only the layers you hatch change, and they are replaced in
+place rather than duplicated: their `<text>` elements and filled shapes are removed and the pen
+strokes go into that same layer, keeping its name, position and everything else in it (with
+`--contour-separate-layer`, the outlines get a "`<layer>` contour" layer of their own right
+after it, for a second pen). The CLI hatches every layer that has text or filled shapes; the
+browser UI and FontHatch.app hatch only the layers you choose. In hatch mode, each glyph keeps its true outline while its interior is filled with one of
 several plotter-friendly patterns; in singleline mode, glyphs are replaced with a Hershey-style
 single-stroke font. The output is a real plotter file — the same pipeline the CLI and specimen
-sheets use — so what you see is what the pen draws.
+sheets use — so what you see is what the pen draws. (One opt-in exception to the
+read-and-write-back-as-is guarantee: `--occult`, which has to flatten the document to cut
+the lines hidden behind the text — see [Hidden lines](#hidden-lines).)
 
 (The GUI's live preview is the one exception: since it's built on vsketch/vpype, which can only
 render line geometry, the on-screen preview approximates the source file — flattening non-text
@@ -49,29 +52,104 @@ pip install -e ".[dev]"
 ```bash
 fonthatch in.svg out.svg --mode hatch --fill-type spiraling --pen-width 0.3mm
 fonthatch in.svg out.svg --mode singleline --font futural
+fonthatch in.svg out.svg --color "#1d2b64" --contour-separate-layer --contour-color "#b3261e"
 ```
 
 Run `fonthatch --help` for the full option list (spacing, inset, angle, contour mode,
 merge behavior, accented single-stroke fonts, and more).
 
+`--color` and `--contour-color` set the stroke colour of the generated layers, so plotter
+software can map each one to a pen. Strokes are reordered within each layer to cut pen-up
+travel (typically by a third or more); `--no-optimize-travel` keeps them in text order.
+
 `fonthatch` also registers as a [vpype plugin](https://vpype.readthedocs.io/en/stable/plugins.html)
 (`fonthatch`/`fonthatch-write` commands) for use inside vpype pipelines.
 
-### Interactive GUI
+### Hidden lines
+
+`--occult` treats every glyph as opaque and cuts whatever is drawn behind it, so the pen
+never draws through the text. The cutting is done by the
+[occult](https://github.com/LoicGoulefert/occult) vpype plugin, and its three flags pass
+straight through:
+
+| flag | effect |
+| --- | --- |
+| `-i`, `--ignore-layers` | drop layer boundaries, so a shape also hides whatever it overlaps on its **own** layer |
+| `-a`, `--across-layers` | occult across layers only, never within one — already what `--occult` does on its own, and what wins if `-i` is also given |
+| `-k`, `--keep-occulted` | keep what was cut away, on its own `occulted` layer, instead of discarding it |
+
+```bash
+fonthatch in.svg out.svg --occult -k
+vpype read in.svg fonthatch --occult -i fonthatch-write out.svg
+```
+
+Cross-layer is the default because the glyph outlines doing the occulting sit on a layer
+of their own — occult's own per-layer default would remove nothing at all.
+
+Two things to know:
+
+- **`--occult` gives up the untouched passthrough.** Cutting artwork means turning it into
+  lines first, so an occulted run writes a flattened, lines-only SVG: gradients, fills,
+  nested groups and per-element styling do not survive it, only the strokes a pen would
+  actually draw. Without `--occult` nothing changes — the original document still passes
+  through exactly as before.
+- **Counters are solid.** occult has no notion of holes, so the middle of an "o", "e" or
+  "a" knocks the background out along with the rest of the glyph rather than letting it
+  show through.
+
+### Browser UI
+
+```bash
+fonthatch-web
+```
+
+Opens FontHatch in your browser (served from this computer at `http://localhost:8765`, with
+no extra dependencies). Drop in an SVG, pick a fill per layer and see exactly what the pen
+will draw:
+
+- the preview shows the real pen width, the order strokes are drawn in and the pen-up travel
+- a plot replay runs through every stroke, timed from your plotter's speeds
+- the status bar estimates stroke count, drawn length and plot time (including acceleration)
+- each layer can have its own pen colour and settings; a layer keeps only the settings you
+  change on it, and follows the shared ones for everything else
+- it flags fonts that aren't installed, and you can add a font file from the page
+
+**Save project** (⌘S) writes a `.fonthatch` file with every setting — per-layer settings,
+hidden layers, hidden-line removal, preview ink and plotter speeds — and a link to the SVG
+rather than a copy of it. Edit the SVG and reopen the project to pick up the changes. If
+the SVG was moved or renamed, FontHatch asks you to locate it; save again to keep the new
+link. Projects need native file dialogs, so they're available in FontHatch.app and in
+`fonthatch-web` on macOS.
+
+**Export SVG** replaces only the layers marked *Hatched* — select a layer and choose **Hatch
+this layer**, or change any of its settings. Every other layer is exported exactly as it is in
+your file; the shared "All layers" settings are the starting point for the layers you hatch.
+With every layer hatched, the export is the same file the CLI writes. Use `--port` to pick a port and
+`--no-browser` to skip opening a tab. If the command isn't found after an update, reinstall
+with `pip install -e .`, or run `python -m fonthatch.web`.
+
+### Interactive GUI (legacy)
 
 ```bash
 fonthatch-gui
 ```
 
 Launches a live [vsketch](https://github.com/abey79/vsketch) viewer for tuning parameters
-interactively before exporting.
+interactively before exporting. The browser UI above covers the same ground.
 
 ### Python API
 
-```python
-from fonthatch import process_svg, HatchParams, FillType
+Lengths are in CSS px (96 per inch), not millimetres. Convert with `vpype.convert_length`:
 
-process_svg("in.svg", "out.svg", HatchParams(fill_type=FillType.SPIRALING, pen_width=0.35))
+```python
+import vpype
+from fonthatch import process_svg, HatchParams, FillType, OccultParams
+
+mm = vpype.convert_length
+process_svg("in.svg", "out.svg", HatchParams(fill_type=FillType.SPIRALING, pen_width=mm("0.35mm")))
+
+# with hidden-line removal (see "Hidden lines" above)
+process_svg("in.svg", "out.svg", HatchParams(), occult_params=OccultParams(enabled=True))
 ```
 
 ## Development

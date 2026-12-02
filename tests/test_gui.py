@@ -4,6 +4,7 @@ import pytest
 import vpype
 
 import fonthatch.gui.sketch as sketch_module
+from fonthatch.core.occlusion import OCCULTED_LAYER_NAME, OccultParams
 from fonthatch.core.render import RenderParams
 from fonthatch.gui.sketch import FontHatchSketch
 
@@ -29,6 +30,10 @@ def _reset_params():
     FontHatchSketch.contour_mode.set_value("outer")
     FontHatchSketch.singleline_font.set_value("futural*")
     FontHatchSketch.singleline_round_corners.set_value(False)
+    FontHatchSketch.occult.set_value(False)
+    FontHatchSketch.occult_ignore_layers.set_value(False)
+    FontHatchSketch.occult_across_layers.set_value(False)
+    FontHatchSketch.occult_keep_occulted.set_value(False)
     # Selection-target override state lives at module scope (SketchClass
     # instances are recreated on every execute()/redraw, so it can't live
     # on self) — reset it directly so one test's overrides can't leak into
@@ -44,9 +49,18 @@ def _reset_params():
     # compute for real — see `_compute`) must go through `_compute()`.
     sketch_module._displayed_default_render_params = RenderParams()
     sketch_module._displayed_layer_overrides.clear()
+    # Occlusion settings are document-wide, so they get no per-layer override
+    # — but they do have the same live/displayed pair, and the same need to
+    # not leak between tests.
+    sketch_module._default_occult_params = OccultParams()
+    sketch_module._displayed_occult_params = OccultParams()
     sketch_module._preview_has_content = False
     sketch_module._preview_dirty = False
     sketch_module._compute_requested = False
+    # Sidebar toggles (auto-compute checkbox / show-original button) — also
+    # module-scope, for the same reason, so also reset between tests.
+    sketch_module._auto_compute = False
+    sketch_module._show_original = True
 
 
 def _compute():
@@ -157,7 +171,7 @@ def test_live_preview_redraw_writes_nothing_to_disk(tmp_path):
     assert not out_path.exists()
 
 
-def test_export_hides_original_text_and_writes_visible_hatched_layer(tmp_path):
+def test_export_replaces_original_text_with_a_visible_hatched_layer(tmp_path):
     """Exercises the same export_full_document() + _write_output() the
     sidebar's "Export" button (SketchViewer.on_like, patched in
     _patch_gui_chrome) calls directly."""
@@ -171,7 +185,7 @@ def test_export_hides_original_text_and_writes_visible_hatched_layer(tmp_path):
     assert out_path.exists()
     written = out_path.read_text()
     assert list(_exported_hatched_group(written))
-    assert "display:none" in written  # the original <text>, hidden in place
+    assert "<text" not in written  # the original <text>, replaced
 
 
 def test_export_output_has_no_fill_and_stroke_width_set(tmp_path):
@@ -534,3 +548,285 @@ def test_post_finalize_hides_text_layer_after_native_save(tmp_path):
     sketch.post_finalize(sketch.vsk, saved_path)
     svg_text = saved_path.read_text()
     assert "display:none" in svg_text
+
+
+def _write_shapes_svg(path: Path) -> None:
+    path.write_text(
+        """<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">
+  <g inkscape:label="1" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+    <rect x="10" y="10" width="20" height="20" fill="red"/>
+  </g>
+  <g inkscape:label="2" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+    <text x="80" y="30" font-size="20">Hi</text>
+    <circle cx="150" cy="20" r="10" fill="blue"/>
+  </g>
+</svg>"""
+    )
+
+
+def test_layer_picker_includes_a_shapes_only_layer(tmp_path):
+    """A layer with no <text> at all — only a closed, filled shape — must
+    still show up as a selectable entry in the selected_layer dropdown
+    (`_LAYER_LABELS_ATTR`, rebuilt by `_cached_glyph_outlines` on every
+    file load), not just layers that happen to contain text."""
+    src = tmp_path / "shapes.svg"
+    _write_shapes_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    FontHatchSketch.execute(finalize=True)
+
+    selected_layer_param = FontHatchSketch.selected_layer
+    assert selected_layer_param.choices == (0, 1, 2)
+    labels = getattr(selected_layer_param, sketch_module._LAYER_LABELS_ATTR)
+    assert labels[1] == "1 — +1 shape"
+    assert labels[2] == "2 — Hi (+1 shape)"
+
+
+def test_export_replaces_original_filled_shape_with_its_hatching(tmp_path):
+    """Mirrors test_export_replaces_original_text_with_a_visible_hatched_layer,
+    but for a closed, filled shape instead of <text> — the shape's own
+    layer must get a real "hatched" group in place of the original <rect>,
+    exactly like <text>."""
+    src = tmp_path / "shapes.svg"
+    _write_shapes_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    out_path = tmp_path / "out.svg"
+    FontHatchSketch.output_path.set_value(str(out_path))
+    sketch = FontHatchSketch.execute(finalize=True)
+    svg_text = sketch.export_full_document()
+    sketch._write_output(svg_text)
+
+    written = out_path.read_text()
+    assert list(_exported_hatched_group(written, layer_id=1))
+    from lxml import etree
+
+    root = etree.fromstring(written.encode("utf-8"))
+    assert not [el for el in root.iter() if el.tag.endswith("}rect")]
+
+
+def _layer_names(sketch) -> list[str | None]:
+    return [lc.property(vpype.METADATA_FIELD_NAME) for lc in sketch.vsk.document.layers.values()]
+
+
+def test_hide_original_leaves_only_generated_layers_in_preview(tmp_path):
+    """The "Hide original" button drops the source document's own content
+    from the live preview — both the layers vpype read out of the input SVG
+    and the "text" layer standing in for its original <text> — leaving only
+    fonthatch's own hatched/contour output. Toggling back restores them."""
+    src = tmp_path / "shapes.svg"
+    _write_shapes_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    shown = _compute()
+    assert "text" in _layer_names(shown)
+    assert _hatched_segment_count(shown) > 0
+    shown_layer_count = len(shown.vsk.document.layers)
+
+    assert FontHatchSketch.toggle_show_original() is False
+    hidden = FontHatchSketch.execute(finalize=True)
+    names = _layer_names(hidden)
+    assert "text" not in names
+    assert set(names) <= {"hatched", "contour"}
+    # the generated geometry itself is untouched by hiding the original
+    assert _hatched_segment_count(hidden) == _hatched_segment_count(shown)
+    assert len(hidden.vsk.document.layers) < shown_layer_count
+
+    assert FontHatchSketch.toggle_show_original() is True
+    restored = FontHatchSketch.execute(finalize=True)
+    assert "text" in _layer_names(restored)
+    assert len(restored.vsk.document.layers) == shown_layer_count
+
+
+def test_hide_original_does_not_affect_export(tmp_path):
+    """`_show_original` gates the preview only — Export rebuilds through
+    compose.py from the source file, so its output must be byte-identical
+    either way."""
+    src = tmp_path / "shapes.svg"
+    _write_shapes_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    with_original = FontHatchSketch.execute(finalize=True).export_full_document()
+
+    FontHatchSketch.toggle_show_original()
+    without_original = FontHatchSketch.execute(finalize=True).export_full_document()
+
+    assert with_original == without_original
+
+
+def test_auto_compute_renders_without_pressing_the_button(tmp_path):
+    """With auto-compute on, a settings change must produce a real computed
+    preview on the next redraw by itself — no "Compute Preview" click — and
+    leave the preview reporting itself as up to date afterwards."""
+    src = tmp_path / "two_layers.svg"
+    _write_two_layers_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    # Baseline: without auto-compute, a plain redraw stays on the cheap
+    # raw-outline preview (no hatch fill computed at all).
+    assert _hatched_segment_count(FontHatchSketch.execute(finalize=True)) == 0
+    assert not FontHatchSketch.is_preview_up_to_date()
+
+    FontHatchSketch.set_auto_compute(True)
+    assert FontHatchSketch.is_auto_compute()
+    auto = FontHatchSketch.execute(finalize=True)
+    assert _hatched_segment_count(auto) > 0
+    assert FontHatchSketch.is_preview_up_to_date()
+
+
+def test_auto_compute_keeps_up_with_further_edits(tmp_path):
+    """Each subsequent settings change must recompute on its own too, not
+    just the first one after switching auto-compute on."""
+    src = tmp_path / "two_layers.svg"
+    _write_two_layers_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    FontHatchSketch.set_auto_compute(True)
+    first = _hatched_segment_count(FontHatchSketch.execute(finalize=True))
+    assert first > 0
+
+    FontHatchSketch.fill_type.set_value("lines")
+    FontHatchSketch.spacing.set_value(4.0)
+    second = _hatched_segment_count(FontHatchSketch.execute(finalize=True))
+    assert FontHatchSketch.is_preview_up_to_date()
+    assert second != first
+
+    # and it must agree with what an explicit Compute Preview would give
+    FontHatchSketch.set_auto_compute(False)
+    assert _hatched_segment_count(_compute()) == second
+
+
+def test_auto_compute_off_by_default_leaves_button_in_charge(tmp_path):
+    """Regression guard for the default: nothing should auto-render unless
+    the checkbox is actually ticked."""
+    src = tmp_path / "two_layers.svg"
+    _write_two_layers_svg(src)
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(src))
+    assert not FontHatchSketch.is_auto_compute()
+
+    FontHatchSketch.spacing.set_value(3.0)
+    assert _hatched_segment_count(FontHatchSketch.execute(finalize=True)) == 0
+    assert not FontHatchSketch.is_preview_up_to_date()
+
+
+# --- hidden-line removal (occult) ------------------------------------------
+
+
+def _source_layer_length(sketch, layer_id: int = 1) -> float:
+    return round(float(sketch.vsk.document.layers[layer_id].length()), 1)
+
+
+def test_occult_cuts_the_artwork_behind_the_text_in_the_preview():
+    """The occult params are document-wide (see `_default_occult_params`),
+    but they are still ordinary settings: they mark the preview dirty and
+    take effect on the next compute, like everything else in the panel."""
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    plain = _compute()
+    plain_length = _source_layer_length(plain)
+
+    FontHatchSketch.occult.set_value(True)
+    assert not FontHatchSketch.execute(finalize=True).is_preview_up_to_date()
+
+    occulted = _compute()
+    assert _source_layer_length(occulted) < plain_length
+    # the hatch itself is drawn after the mask, so it survives untouched
+    assert _hatched_segment_count(occulted) == _hatched_segment_count(plain)
+
+
+def test_occult_leaves_the_text_mask_intact_in_the_preview():
+    """"text" is the occlusion mask and is also what the preview shows in
+    place of the source file's real <text> — it must come back whole."""
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+
+    def text_length(sketch):
+        return round(
+            sum(
+                float(lc.length())
+                for lc in sketch.vsk.document.layers.values()
+                if lc.property(vpype.METADATA_FIELD_NAME) == "text"
+            ),
+            1,
+        )
+
+    plain = text_length(_compute())
+    FontHatchSketch.occult.set_value(True)
+    assert text_length(_compute()) == plain
+
+
+def test_occult_ignore_layers_cuts_more_than_the_default():
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    FontHatchSketch.occult.set_value(True)
+    across = _source_layer_length(_compute())
+
+    FontHatchSketch.occult_ignore_layers.set_value(True)
+    assert _source_layer_length(_compute()) < across
+
+
+def test_occult_keep_occulted_adds_a_layer_that_survives_hide_original():
+    """The "occulted" layer is fonthatch's own output, not source content, so
+    "Hide original" must leave it on screen alongside hatched/contour."""
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    FontHatchSketch.occult.set_value(True)
+    FontHatchSketch.occult_keep_occulted.set_value(True)
+    assert OCCULTED_LAYER_NAME in _layer_names(_compute())
+
+    assert FontHatchSketch.toggle_show_original() is False
+    names = _layer_names(FontHatchSketch.execute(finalize=True))
+    assert OCCULTED_LAYER_NAME in names
+    assert "text" not in names
+
+
+def test_occult_is_off_until_computed():
+    """Opening a file renders the cheap raw-outline stand-in with no hatch or
+    contour yet — nothing for occlusion to be about, and the one redraw that
+    is supposed to stay cheap. See `_occult_preview_params`."""
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    FontHatchSketch.occult.set_value(True)
+    assert _source_layer_length(FontHatchSketch.execute(finalize=True)) == 560.0
+
+
+def test_export_with_occult_writes_flattened_output_with_the_mask_hidden(tmp_path):
+    """Export can't graft onto the untouched original once occlusion is on —
+    there would be nothing to cut. The original <text> goes, and the "text"
+    mask layer is written hidden in its place."""
+    from lxml import etree
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    FontHatchSketch.occult.set_value(True)
+    svg_text = _compute().export_full_document()
+
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    assert not [el for el in root.iter() if el.tag.endswith("}text")]
+    label = "{http://www.inkscape.org/namespaces/inkscape}label"
+    hidden = [el for el in root.iter() if el.get(label) == "text"]
+    assert hidden and "display:none" in hidden[0].get("style", "")
+
+
+def test_export_without_occult_still_passes_the_original_through(tmp_path):
+    """Regression guard on the default path: --occult off keeps compose.py's
+    passthrough output — the artwork stays real SVG (not flattened to
+    lines), and the text is replaced by hatching in its own layer."""
+    from lxml import etree
+
+    _reset_params()
+    FontHatchSketch.input_path.set_value(str(FIXTURES / "occlusion.svg"))
+    svg_text = FontHatchSketch.execute(finalize=True).export_full_document()
+
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    assert not [el for el in root.iter() if el.tag.endswith("}text")]
+    assert any(el.tag.endswith("}rect") for el in root.iter())  # the artwork, still real SVG
+    assert any((el.get("id") or "").startswith("fonthatch-hatched-") for el in root.iter())

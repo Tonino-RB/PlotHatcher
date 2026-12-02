@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Styled the way Illustrator's default export does it: a <style> block plus class attributes. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80" viewBox="0 0 200 80">
+  <style type="text/css">
+    /* comment */
+    .st0{fill:none;stroke:#000000;stroke-width:0.5;}
+    .st1{font-family:'Georgia';font-size:40px;}
+    .st2{fill:#2743D6;}
+    rect.hidden-by-class, .gone{display:none;}
+  </style>
+  <rect class="st0" x="5" y="5" width="190" height="70"/>
+  <text class="st1" x="20" y="55" style="font-size:30px">Hi</text>
+  <circle class="st2" cx="160" cy="40" r="15"/>
+  <rect class="hidden-by-class" x="0" y="0" width="10" height="10" fill="red"/>
+</svg>

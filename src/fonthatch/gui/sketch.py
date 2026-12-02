@@ -18,13 +18,28 @@ viewer has its own native per-layer visibility toggle (the "Layer" button in
 its toolbar), so use that to hide the "text" outline layer if it makes
 mode/hatch changes hard to see. The preview is necessarily an
 *approximation*, though: vsketch/vpype can only render line geometry, so
-anything else in the source SVG (shapes, images, gradients...) either
-doesn't show up here at all or shows up flattened to lines, and the "text"
-layer here is glyph-outline paths, not real ``<text>``. The Export button's
-actual saved output (``export_full_document``, via ``compose.py``) does not
-share this limitation — it grafts the hatch/contour output onto an untouched
-copy of the original document, so everything else in the source file, and
-the original ``<text>`` elements themselves, come through unchanged.
+anything else in the source SVG (images, gradients...) either doesn't show
+up here at all or shows up flattened to lines, and the "text" layer here is
+glyph-outline paths, not real ``<text>``. Closed, filled shapes
+(``<rect>``/``<circle>``/``<ellipse>``/``<polygon>``/``<polyline>``/``<path>``
+— see ``shapes.py``) *are* hatchable, exactly like glyphs: ``pipeline.
+extract_all_outlines`` extracts both into one list, so a shape sits in
+whatever source layer it came from right alongside any text there, sharing
+that layer's one render-params override (see ``selected_layer`` below) and
+showing up in the same "hatched"/"contour" preview layers. Unlike ``<text>``
+(which vpype's reader skips outright, so the "text" layer is the *only*
+place its outline shows up), a filled shape's plain stroke outline is
+already part of ``_cached_base_document`` (vpype's own, unmodified read of
+the source SVG) — so once hatched, the live preview shows *both* that
+original outline *and* the new hatched fill on top of it, with no
+per-shape toggle to hide just the former (only the coarser native "Layer"
+toggle, on whichever source layer it's in). The Export button's actual
+saved output (``export_full_document``, via ``compose.py``) does not share
+either limitation — it grafts the hatch/contour output onto an untouched
+copy of the original document, so everything else in the source file comes
+through unchanged, and the original ``<text>``/shape elements it did hatch
+are hidden in place there (``compose.hide_originals``), leaving nothing
+doubled.
 
 ``selected_layer`` lets each of the SVG's own top-level layers get its own
 hatch/mode settings instead of one shared setting for everything: 0 means
@@ -32,15 +47,27 @@ hatch/mode settings instead of one shared setting for everything: 0 means
 its own", N means "edit only layer N" (numbered exactly the way vpype
 itself numbers a document's top-level layers, see ``_toplevel_layer_ids``
 in svg_text.py — so it matches the same numbers the vpype viewer's own
-"Layer" toggle shows). Unlike a plain number field, it's rendered as a
-dropdown listing the layers actually present in whatever file is loaded,
-each entry labelled with that layer's own text (see ``_LAYER_LABELS_ATTR``,
-rebuilt on every redraw by the patched ``ChoiceParamWidget`` — see below
-for why that rebuild is necessary at all). ``reset_selected_layer`` (a
+"Layer" toggle shows). A layer shows up here as soon as it has *either* text
+or a closed, filled shape of its own — a shapes-only layer (no ``<text>`` at
+all) is just as selectable as a text one, and a layer with both edits both
+together as one unit (see ``compose.py``'s ``by_layer`` grouping). Unlike a
+plain number field, it's rendered as a dropdown listing the layers actually
+present in whatever file is loaded, each entry labelled with that layer's
+own text plus a shape count where relevant, e.g. ``"Hello (+3 shapes)"`` or,
+for a shapes-only layer, ``"+3 shapes"`` (see ``_layer_choice_label``;
+choices rebuilt on every redraw by the patched ``ChoiceParamWidget`` — see
+below for why that rebuild is necessary at all). ``reset_selected_layer`` (a
 real sidebar button now, not a self-unchecking checkbox — see
 ``_patch_gui_chrome``) drops whichever layer is currently selected's own
 override and snaps its index back to 0, so it goes back to being covered
 by the shared default, same as if it had never been singled out.
+
+Render mode still applies uniformly per layer: SINGLELINE only ever
+replaces ``<text>`` glyphs (a shape has no font glyph to Hershey-substitute
+— see ``render.render_glyph_lines``), so a layer with both text and shapes
+set to SINGLELINE renders its text as single-stroke lines and its shapes as
+nothing at all. HATCH mode's contour/fill applies to shapes exactly as it
+does to glyphs.
 
 An earlier version of this also let individual ``<text>`` elements get
 their own override (``selected_text``/``select_mode``), grouped by
@@ -144,9 +171,11 @@ import vsketch
 from fonthatch.core.compose import compose_svg_string
 from fonthatch.core.hatch import ContourMode, FillType, HatchParams
 from fonthatch.core.layers import DEFAULT_QUANTIZATION, TEXT_LAYER_NAME, build_document_per_layer
+from fonthatch.core.occlusion import OccultParams, apply_occlusion
 from fonthatch.core.outlines import GlyphOutline
-from fonthatch.core.pipeline import extract_glyph_outlines
+from fonthatch.core.pipeline import extract_all_outlines, process_svg_to_string
 from fonthatch.core.render import RenderMode, RenderParams
+from fonthatch.core.shapes import ShapeRun
 from fonthatch.core.accents import mark_font_name, marked_font_names, unmark_font_name
 from fonthatch.core.svg_output import hide_layers_in_file
 
@@ -239,6 +268,21 @@ the next successful compute overwrites it."""
 _displayed_layer_overrides: dict[tuple[str, int], RenderParams] = {}
 """Same idea as `_displayed_default_render_params`, but per (input_path,
 layer_index) — the committed counterpart of `_layer_overrides`."""
+
+_default_occult_params = OccultParams()
+"""Hidden-line removal settings (see core/occlusion.py). Document-wide by
+nature — occlusion is about how layers sit in front of one another, which
+no single layer can answer on its own — so unlike everything else in the
+panel these are deliberately *not* part of `RenderParams` and get no
+per-layer override: `selected_layer` doesn't apply to them, and switching
+selection leaves them alone. Written by `draw()` straight from the Param
+fields, on the way past."""
+_displayed_occult_params = OccultParams()
+"""The committed counterpart of `_default_occult_params`, exactly as
+`_displayed_default_render_params` is to `_default_render_params` — so
+toggling `occult` marks the preview dirty and waits for "Compute Preview"
+like any other setting, rather than re-occulting the document on the next
+keystroke."""
 _preview_has_content = False
 """Whether `_displayed_default_render_params`/`_displayed_layer_overrides`
 hold a real, previously-computed hatch/contour result for the *current*
@@ -293,13 +337,56 @@ by contrast, are always called *from* `draw()` itself, so they're always
 already running in the correct (`run_path`) copy and can read/write these
 globals directly."""
 
+_auto_compute = False
+"""Whether every redraw whose settings have drifted from what's displayed
+should compute a fresh preview on its own, instead of waiting for an
+explicit "Compute Preview" click. Driven by the sidebar's "Auto-compute on
+change" checkbox (see `_patch_gui_chrome`); read by `draw()`, which just
+sets `_compute_requested` itself when this is on and the preview isn't
+already up to date — so the auto path and the button path converge on the
+exact same machinery rather than being two ways of rendering.
 
-def _layer_choice_label(index: int, text: str) -> str:
-    if not text:
-        return f"{index} — (no text)"
-    if len(text) > _LAYER_LABEL_TEXT_MAX:
+Off by default, deliberately: hatching is the expensive step, and with this
+on, *every* redraw pays for it — and the viewer redraws on every keystroke
+and every slider tick, so scrubbing a value through a heavy document
+recomputes at each intermediate step. `_render_cache` keeps that to only the
+layers whose own effective params actually changed, which makes it
+comfortable on typical documents, but the explicit button remains the safe
+choice for big ones. Same two-namespace hazard as `_compute_requested`
+above: written/read through `FontHatchSketch.set_auto_compute`/
+`is_auto_compute`, never a bare global write from a handler."""
+
+_show_original = True
+"""Whether the live preview includes the source document's own content — the
+layers vpype read straight out of the input SVG (`_cached_base_document`),
+plus the "text" layer of original glyph outlines — alongside the
+hatched/contour layers fonthatch generates. Toggled by the sidebar's
+"Hide original"/"Show original" button (see `_patch_gui_chrome`), so the
+generated result can be inspected on its own without the source artwork
+underneath it.
+
+Preview-only, and deliberately so: it gates what `_draw_result` copies into
+`vsk.document`, and nothing else. `export_full_document` rebuilds
+independently through `compose.py` (which hides each *hatched* original in
+place in the output SVG regardless), so Export is unaffected by this either
+way. vsketch's own native save does go through `vsk.document`, so a save
+taken while the original is hidden simply won't contain those layers — which
+is what "show me only what was generated" should mean there too. Same
+two-namespace hazard as `_compute_requested` above: written/read through
+`FontHatchSketch.toggle_show_original`/`is_showing_original`."""
+
+
+def _layer_choice_label(index: int, text: str, shape_count: int) -> str:
+    if text and len(text) > _LAYER_LABEL_TEXT_MAX:
         text = text[: _LAYER_LABEL_TEXT_MAX - 1] + "…"
-    return f"{index} — {text}"
+    shapes_suffix = f"+{shape_count} shape{'s' if shape_count != 1 else ''}" if shape_count else ""
+    if text and shapes_suffix:
+        return f"{index} — {text} ({shapes_suffix})"
+    if text:
+        return f"{index} — {text}"
+    if shapes_suffix:
+        return f"{index} — {shapes_suffix}"
+    return f"{index} — (no text)"
 
 
 def _cached_glyph_outlines(input_path: str) -> list[GlyphOutline] | None:
@@ -321,14 +408,15 @@ def _cached_glyph_outlines(input_path: str) -> list[GlyphOutline] | None:
         _preview_has_content = False
         _preview_dirty = False
         _compute_requested = False
-        outlines = extract_glyph_outlines(input_path)
+        outlines = extract_all_outlines(input_path)
         _outline_cache[key] = outlines
         _base_document_cache[key] = vpype.read_multilayer_svg(input_path, quantization=DEFAULT_QUANTIZATION)
         layer_groups = _describe_groups(outlines, key=lambda g: g.run.layer_index)
-        for index, text in layer_groups:
-            print(f"fonthatch: layer #{index}: {text!r}")
+        for index, text, shape_count in layer_groups:
+            shapes_note = f" (+{shape_count} shapes)" if shape_count else ""
+            print(f"fonthatch: layer #{index}: {text!r}{shapes_note}")
         layer_choices = [(0, "0 — All layers (shared default)")] + [
-            (index, _layer_choice_label(index, text)) for index, text in layer_groups
+            (index, _layer_choice_label(index, text, shape_count)) for index, text, shape_count in layer_groups
         ]
         selected_layer_param = FontHatchSketch.selected_layer
         selected_layer_param.choices = tuple(index for index, _ in layer_choices)
@@ -347,20 +435,35 @@ def _cached_base_document(input_path: str) -> vpype.Document | None:
     return _base_document_cache.get((input_path, mtime))
 
 
-def _describe_groups(glyph_outlines: list[GlyphOutline], key) -> list[tuple[int, str]]:
-    """One (index, concatenated text) pair per distinct value of `key(glyph)`
-    (here, always `layer_index`), in document order — also used to build
-    the selected_layer dropdown's labels (see `_cached_glyph_outlines`),
-    since vsketch's Param choices are fixed at class-definition time and
-    can't be repopulated from whatever file happens to be loaded."""
+def _describe_groups(glyph_outlines: list[GlyphOutline], key) -> list[tuple[int, str, int]]:
+    """One (index, concatenated text, shape count) triple per distinct value
+    of `key(glyph)` (here, always `layer_index`), in document order — also
+    used to build the selected_layer dropdown's labels (see
+    `_cached_glyph_outlines`), since vsketch's Param choices are fixed at
+    class-definition time and can't be repopulated from whatever file
+    happens to be loaded.
+
+    Shape outlines (`shapes.ShapeRun` — see `outlines.GlyphOutline`'s
+    docstring) are counted separately rather than folded into the
+    concatenated text: `ShapeRun.text` is always empty, so telling a shape
+    apart from text is done by `run`'s type, not by that empty string —
+    which also happens to be what a position-only, genuinely-empty
+    `TextRun` looks like, and that must still count as "has text" (an empty
+    contribution to the join, not a phantom shape)."""
     texts: dict[int, list[str]] = {}
+    shape_counts: dict[int, int] = {}
     seen_run_ids: set[int] = set()
     for glyph in glyph_outlines:
         if id(glyph.run) in seen_run_ids:
             continue
         seen_run_ids.add(id(glyph.run))
-        texts.setdefault(key(glyph), []).append(glyph.run.text)
-    return sorted((index, "".join(parts)) for index, parts in texts.items())
+        group_key = key(glyph)
+        if isinstance(glyph.run, ShapeRun):
+            shape_counts[group_key] = shape_counts.get(group_key, 0) + 1
+            texts.setdefault(group_key, [])
+        else:
+            texts.setdefault(group_key, []).append(glyph.run.text)
+    return sorted((index, "".join(parts), shape_counts.get(index, 0)) for index, parts in texts.items())
 
 
 def _current_target(selected_layer: int) -> int | None:
@@ -392,6 +495,8 @@ def _is_preview_dirty(input_path: str) -> bool:
     (`_displayed_default_render_params`/`_displayed_layer_overrides`)."""
     if _default_render_params != _displayed_default_render_params:
         return True
+    if _default_occult_params != _displayed_occult_params:
+        return True
     live = {key: value for key, value in _layer_overrides.items() if key[0] == input_path}
     displayed = {key: value for key, value in _displayed_layer_overrides.items() if key[0] == input_path}
     return live != displayed
@@ -403,9 +508,11 @@ def _commit_displayed_params(input_path: str) -> None:
     `_displayed_default_render_params`/`_displayed_layer_overrides` so
     that's what subsequent redraws keep showing until the user edits
     something and explicitly recomputes again."""
-    global _displayed_default_render_params, _preview_has_content, _preview_dirty, _compute_requested
+    global _displayed_default_render_params, _displayed_occult_params
+    global _preview_has_content, _preview_dirty, _compute_requested
 
     _displayed_default_render_params = _default_render_params
+    _displayed_occult_params = _default_occult_params
     for key in [key for key in _displayed_layer_overrides if key[0] == input_path]:
         del _displayed_layer_overrides[key]
     _displayed_layer_overrides.update(
@@ -537,6 +644,12 @@ _SECTION_HEADERS: dict[str, str] = {
     "angle": "Shared geometry (applies across fill types except where noted)",
     "draw_contour": "Contour / outline",
     "singleline_font": "Singleline mode (render mode = singleline only)",
+    "occult": (
+        "Hidden lines — applies to the whole document, not the selected layer\n"
+        "Every glyph becomes opaque and whatever sits behind it is cut away.\n"
+        "Export writes a flattened, lines-only SVG while this is on: artwork\n"
+        "has to be line geometry before any of it can be cut."
+    ),
 }
 """Section headers inserted into the parameter panel, keyed by whichever
 param starts that section (see `_patch_params_panel_layout`). vsketch's Param
@@ -551,6 +664,10 @@ _PARAM_LABELS: dict[str, str] = {
     "guarantee_coverage": "Guarantee coverage",
     "angle": "Angle (lines / crosshatch / zigzag)",
     "zigzag_passes": "Zigzag passes (zigzag only)",
+    "occult": "Occult (hide lines behind text)",
+    "occult_ignore_layers": "Ignore layers (-i)",
+    "occult_across_layers": "Across layers only (-a)",
+    "occult_keep_occulted": "Keep occulted lines (-k)",
 }
 """Short param-panel labels overriding the default `_beautify(name)` one,
 for params whose plain title-cased name doesn't say which fill type(s) they
@@ -628,6 +745,24 @@ class FontHatchSketch(vsketch.SketchClass):
     singleline_font = vsketch.Param("futural*", choices=marked_font_names())
     singleline_round_corners = vsketch.Param(False)
 
+    occult = vsketch.Param(False)
+    """Hidden-line removal: treat every glyph as opaque and cut whatever is
+    drawn behind it, so the pen never draws through the text. Applies to the
+    whole document, not the selected layer. Note the Export button writes a
+    flattened, lines-only SVG while this is on — cutting artwork means
+    turning it into lines first, so the untouched-original passthrough
+    (compose.py) can't be used. See core/occlusion.py."""
+    occult_ignore_layers = vsketch.Param(False)
+    """occult's -i. Drops layer boundaries, so a shape also hides whatever it
+    overlaps on its *own* layer, not just on other layers."""
+    occult_across_layers = vsketch.Param(False)
+    """occult's -a. Occult across layers only, never within one — already
+    what `occult` does on its own, and what wins if `occult_ignore_layers` is
+    also set."""
+    occult_keep_occulted = vsketch.Param(False)
+    """occult's -k. Keep what was cut away, on its own "occulted" layer,
+    instead of discarding it."""
+
     @property
     def param_set(self) -> dict:
         """Same as vsketch.SketchClass.param_set, minus input_path/output_path:
@@ -647,13 +782,32 @@ class FontHatchSketch(vsketch.SketchClass):
         return p.with_name(p.stem + "_hatched" + p.suffix)
 
     def draw(self, vsk: vsketch.Vsketch) -> None:
+        global _compute_requested, _default_occult_params
+
         glyph_outlines = _cached_glyph_outlines(self.input_path)
         if glyph_outlines is None:
             vsk.size("a5", landscape=True, center=False)
             return
 
         target = _current_target(self.selected_layer)
+        # Straight onto the global, with no per-layer resolution to do (see
+        # `_default_occult_params`) — but before `_sync_selection`, which is
+        # what recomputes `_preview_dirty` and so has to see this edit.
+        _default_occult_params = self._occult_params()
         _sync_selection(type(self), self.input_path, target, self._render_params())
+
+        # Auto-compute: exactly what the "Compute Preview" button does, just
+        # triggered by the redraw itself. Written onto the global rather than
+        # kept local because `_layer_preview_params` reads `_compute_requested`
+        # directly to decide between the live params and the last committed
+        # snapshot — a local would render the stale snapshot and then commit it
+        # as if it were fresh. Safe as a bare write: `draw()` always runs in
+        # the same (`run_path`) module copy these globals live in, unlike the
+        # `_patch_gui_chrome` handlers — see `_compute_requested`'s docstring.
+        # Placed after `_sync_selection`, which is what recomputes
+        # `_preview_dirty` for the edit that triggered this redraw.
+        if _auto_compute and not self.is_preview_up_to_date():
+            _compute_requested = True
 
         compute_now = _compute_requested
         try:
@@ -695,6 +849,27 @@ class FontHatchSketch(vsketch.SketchClass):
             contour_separate_layer=self.contour_separate_layer,
             contour_mode=ContourMode(self.contour_mode),
         )
+
+    def _occult_params(self) -> OccultParams:
+        return OccultParams(
+            enabled=self.occult,
+            ignore_layers=self.occult_ignore_layers,
+            across_layers=self.occult_across_layers,
+            keep_occulted=self.occult_keep_occulted,
+        )
+
+    def _occult_preview_params(self) -> OccultParams:
+        """`_layer_preview_params`' three-way live/displayed/neither choice,
+        for the occlusion settings — same reasoning, same states. The
+        "neither" case (nothing computed for this file yet, so the preview is
+        the cheap raw-outline stand-in) comes back disabled: there is no
+        hatch or contour on screen for occlusion to be about yet, and it is
+        exactly the redraw that is supposed to stay cheap."""
+        if _compute_requested:
+            return _default_occult_params
+        if _preview_has_content:
+            return _displayed_occult_params
+        return OccultParams()
 
     def _layer_preview_params(self, glyph_outlines: list[GlyphOutline]) -> dict[int, RenderParams]:
         """Per-source-layer settings for the live preview, keyed by
@@ -761,6 +936,18 @@ class FontHatchSketch(vsketch.SketchClass):
         `draw()`, via `_sync_selection`), so Export matches what's on
         screen."""
         glyph_outlines = _cached_glyph_outlines(self.input_path) or []
+        if _default_occult_params.enabled:
+            # The occulted output can't be a graft onto the untouched
+            # original (see pipeline._occulted_svg_string), so it is built
+            # from scratch by the pipeline rather than by compose.py — which
+            # also means no `render_cache`: that keys on glyph identity, and
+            # the pipeline re-extracts its own outlines from the file.
+            return process_svg_to_string(
+                self.input_path,
+                _default_render_params,
+                layer_render_params=self._layer_render_params(),
+                occult_params=_default_occult_params,
+            )
         return compose_svg_string(
             self.input_path,
             glyph_outlines,
@@ -771,7 +958,7 @@ class FontHatchSketch(vsketch.SketchClass):
 
     def _draw_result(self, vsk: vsketch.Vsketch, glyph_outlines: list[GlyphOutline], target: int | None) -> None:
         layer_preview_params = self._layer_preview_params(glyph_outlines)
-        doc, _text_id, layer_ids = build_document_per_layer(
+        doc, text_id, layer_ids = build_document_per_layer(
             self.input_path,
             glyph_outlines,
             _default_render_params,
@@ -780,11 +967,29 @@ class FontHatchSketch(vsketch.SketchClass):
             render_cache=_render_cache,
             base_document=_cached_base_document(self.input_path),
         )
+        occulted_ids = set(doc.ids())
+        doc = apply_occlusion(doc, self._occult_preview_params(), mask_layer_ids=(text_id,))
+        # Whatever `keep_occulted` added, if anything — fonthatch's own
+        # output, so it belongs with `generated_ids` below rather than being
+        # hidden along with the source artwork.
+        occulted_ids = set(doc.ids()) - occulted_ids
 
         width, height = doc.page_size if doc.page_size is not None else (400.0, 300.0)
         vsk.size(width, height, center=False)
 
+        # Everything fonthatch itself produced, as opposed to what came out
+        # of the source file. Note `text_id` is deliberately *not* in here:
+        # the "text" layer is glyph outlines of the document's own original
+        # <text>, i.e. a stand-in for source content (vpype's reader drops
+        # <text>, so it's the only way that content shows up at all) — so
+        # "hide the original" has to take it with the rest of the source
+        # artwork, otherwise the text would stubbornly stay on screen as the
+        # one un-hideable part of the input.
+        generated_ids = {lid for pair in layer_ids.values() for lid in pair if lid is not None} | occulted_ids
+
         for layer_id, lc in doc.layers.items():
+            if not _show_original and layer_id not in generated_ids:
+                continue
             vsk.document.add(lc, layer_id=layer_id)
             # Vsketch.document.add() only copies point data, not layer
             # metadata (name) — propagate what layers.py set.
@@ -849,6 +1054,32 @@ class FontHatchSketch(vsketch.SketchClass):
         whether "Compute Preview" has nothing left to do. See
         `request_compute`."""
         return _preview_has_content and not _preview_dirty
+
+    @classmethod
+    def set_auto_compute(cls, enabled: bool) -> None:
+        """Turn the sidebar's "Auto-compute on change" checkbox state into
+        `_auto_compute`. A real method for the same reason
+        `request_compute` is one — see `_compute_requested`'s docstring."""
+        global _auto_compute
+        _auto_compute = enabled
+
+    @classmethod
+    def is_auto_compute(cls) -> bool:
+        return _auto_compute
+
+    @classmethod
+    def toggle_show_original(cls) -> bool:
+        """Flip `_show_original` and return its new value — the sidebar's
+        "Hide original"/"Show original" button. A real method for the same
+        reason `request_compute` is one — see `_compute_requested`'s
+        docstring."""
+        global _show_original
+        _show_original = not _show_original
+        return _show_original
+
+    @classmethod
+    def is_showing_original(cls) -> bool:
+        return _show_original
 
     def reset_selected_layer(self) -> None:
         """Drops the currently selected layer's own override (if it has
@@ -1122,6 +1353,18 @@ def _patch_gui_chrome() -> None:
         triggers a redraw; it's disabled whenever the preview already
         reflects the current settings (nothing to compute), the same way
         ``reset_btn`` is disabled with nothing selected.
+      - add an "Auto-compute on change" checkbox just above that button, for
+        anyone who'd rather not press it at all: with it ticked, ``draw()``
+        sets ``_compute_requested`` itself whenever the preview isn't
+        already up to date (see ``_auto_compute``), so a settings change
+        renders straight away. The button stays and keeps working — it's
+        simply always disabled while auto-compute keeps the preview current.
+      - add a "Hide original"/"Show original" toggle button below it, which
+        drops the source document's own artwork (and the "text" layer
+        standing in for its original ``<text>``) from the preview so only
+        fonthatch's generated hatch/contour geometry is left on screen — see
+        ``_show_original``. Preview-only: Export rebuilds through
+        ``compose.py`` regardless.
       - refresh the parameter panel from the just-completed draw()'s Param
         values every redraw: `draw()` (via `_sync_selection`) may have
         written a different layer's own stored settings into the
@@ -1131,7 +1374,7 @@ def _patch_gui_chrome() -> None:
         is what actually pushes that into the visible fields.
     """
     from PySide6.QtGui import QKeySequence, QShortcut
-    from PySide6.QtWidgets import QPushButton
+    from PySide6.QtWidgets import QCheckBox, QPushButton
     from vsketch_cli import sketch_viewer
 
     orig_sidebar_init = sketch_viewer.SideBarWidget.__init__
@@ -1140,13 +1383,28 @@ def _patch_gui_chrome() -> None:
         orig_sidebar_init(self, *args, **kwargs)
         self.seed_widget.setVisible(False)
         self.like_btn.setText("Export")
+        self.auto_compute_box = QCheckBox("Auto-compute on change")
+        self.auto_compute_box.setToolTip(
+            "Recompute the preview on every settings change, instead of waiting for "
+            "\"Compute Preview\". Convenient, but every keystroke and slider tick then "
+            "pays for the hatch computation — leave it off on heavy documents."
+        )
         self.compute_btn = QPushButton("Compute Preview")
+        self.show_original_btn = QPushButton("Hide original")
+        self.show_original_btn.setToolTip(
+            "Show or hide the source document's own artwork (and its original text) in "
+            "the preview, so the generated hatch/contour can be inspected on its own. "
+            "Affects the preview only — never the exported file."
+        )
+        self.show_original_btn.setEnabled(False)
         self.reset_btn = QPushButton("Reset to Default")
         self.reset_btn.setEnabled(False)
         layout = self.layout()
         insert_at = layout.indexOf(self.params_widget) + 1
-        layout.insertWidget(insert_at, self.compute_btn)
-        layout.insertWidget(insert_at + 1, self.reset_btn)
+        for offset, widget in enumerate(
+            (self.auto_compute_box, self.compute_btn, self.show_original_btn, self.reset_btn)
+        ):
+            layout.insertWidget(insert_at + offset, widget)
         layout.removeWidget(self.status_label)
         layout.insertWidget(0, self.status_label)
 
@@ -1158,6 +1416,8 @@ def _patch_gui_chrome() -> None:
         orig_viewer_init(self, *args, **kwargs)
         self._sidebar.compute_btn.clicked.connect(self.on_compute)  # type: ignore
         self._sidebar.reset_btn.clicked.connect(self.on_reset)  # type: ignore
+        self._sidebar.show_original_btn.clicked.connect(self.on_toggle_original)  # type: ignore
+        self._sidebar.auto_compute_box.toggled.connect(self.on_auto_compute_toggled)  # type: ignore
         for shortcut in self.findChildren(QShortcut):
             if shortcut.key() == QKeySequence("R"):
                 shortcut.setEnabled(False)
@@ -1176,6 +1436,18 @@ def _patch_gui_chrome() -> None:
         # `run_path`) actually draws against.
         up_to_date = self._sketch_class is not None and self._sketch_class.is_preview_up_to_date()
         self._sidebar.compute_btn.setEnabled(self._sketch is not None and not up_to_date)
+        self._sidebar.show_original_btn.setEnabled(self._sketch is not None)
+        if self._sketch_class is not None:
+            # Re-push the checkbox into the sketch class every redraw, rather
+            # than only on toggle: vsketch_cli's file watcher re-runs
+            # `run_path` on any change to this file, producing a *fresh*
+            # module namespace whose `_auto_compute` is back at its False
+            # default while the checkbox on screen still reads checked. The
+            # widget is the durable state; the class-side global is a
+            # per-load mirror of it.
+            self._sketch_class.set_auto_compute(self._sidebar.auto_compute_box.isChecked())
+            showing_original = self._sketch_class.is_showing_original()
+            self._sidebar.show_original_btn.setText("Hide original" if showing_original else "Show original")
         if self._sketch is not None:
             self._sidebar.params_widget.update_from_param()
 
@@ -1229,6 +1501,30 @@ def _patch_gui_chrome() -> None:
         self.redraw_sketch()
 
     sketch_viewer.SketchViewer.on_reset = patched_on_reset
+
+    def patched_on_toggle_original(self) -> None:
+        if self._sketch_class is None:
+            return
+        # Via self._sketch_class, not a bare global — same two-namespace
+        # reason as patched_on_compute above. The button's own label is
+        # refreshed by patched_redraw_completed, off the same class-side
+        # value, so the two can't disagree.
+        self._sketch_class.toggle_show_original()
+        self.redraw_sketch()
+
+    sketch_viewer.SketchViewer.on_toggle_original = patched_on_toggle_original
+
+    def patched_on_auto_compute_toggled(self, checked: bool) -> None:
+        if self._sketch_class is None:
+            return
+        self._sketch_class.set_auto_compute(bool(checked))
+        # Redraw immediately on being switched *on* so a preview that's
+        # already out of date catches up right away, rather than sitting
+        # stale until the next unrelated edit happens to trigger a redraw.
+        if bool(checked):
+            self.redraw_sketch()
+
+    sketch_viewer.SketchViewer.on_auto_compute_toggled = patched_on_auto_compute_toggled
 
 
 def launch() -> None:

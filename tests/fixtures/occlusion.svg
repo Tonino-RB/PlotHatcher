@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Hidden-line-removal fixture (see tests/test_occlusion.py).
+
+     Two full-width rules for the text to hide, plus a rectangle sharing
+     their layer and overlapping their right-hand end: the text occults the
+     rules across layers (what occulting does on its own), while the
+     rectangle only occults them once ignore-layers drops layer boundaries.
+
+     The text layer is deliberately labelled "Layer 5", not "Layer 2":
+     vpype takes layer ids from the digits in the label and skips layers it
+     reads as empty (text being dropped by its reader, this one is), so the
+     ids are not a draw order and fonthatch's own layers land in the gaps. -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="200" height="100" viewBox="0 0 200 100">
+  <g inkscape:label="Layer 1">
+    <path d="M0,40 L200,40" fill="none" stroke="black"/>
+    <path d="M0,60 L200,60" fill="none" stroke="black"/>
+    <rect x="150" y="30" width="40" height="40" fill="none" stroke="black"/>
+  </g>
+  <g inkscape:label="Layer 5">
+    <text x="40" y="60" font-family="Arial" font-size="48">O</text>
+  </g>
+</svg>

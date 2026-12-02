@@ -179,11 +179,27 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
     return ShapedRun(run=run, font=font_info, upem=upem, glyphs=glyphs, end_x=ux, end_y=uy)
 
 
+def _anchor_shift(anchor: str, width: float) -> float:
+    if anchor == "middle":
+        return -width / 2
+    if anchor == "end":
+        return -width
+    return 0.0
+
+
 def shape_block(block: TextBlock) -> ShapedBlock:
+    """Shape every run of ``block`` and apply ``text-anchor``.
+
+    Anchoring is per *text chunk*, as SVG defines it: every run carrying an
+    absolute ``x`` or ``y`` starts a new chunk, and each chunk is aligned on
+    its own width using the anchor of its first run. This matters for
+    multi-line text — Inkscape writes each line as its own ``<tspan x=..
+    y=..>`` — where aligning the whole block as one unit shifted every
+    centred or right-aligned line by the width of the *last* line."""
     cursor_x = 0.0
     cursor_y = 0.0
-    chunk_start_x: float | None = None
     shaped_runs: list[ShapedRun] = []
+    chunks: list[tuple[str, float, list[ShapedRun]]] = []
 
     for run in block.runs:
         if run.x is not None:
@@ -192,28 +208,25 @@ def shape_block(block: TextBlock) -> ShapedBlock:
             cursor_y = run.y
         cursor_x += run.dx
         cursor_y += run.dy
-        if chunk_start_x is None:
-            chunk_start_x = cursor_x
+        if not chunks or run.x is not None or run.y is not None:
+            chunks.append((run.text_anchor, cursor_x, []))
 
         shaped = _shape_run(run, cursor_x, cursor_y)
         shaped_runs.append(shaped)
+        chunks[-1][2].append(shaped)
         cursor_x = shaped.end_x
         cursor_y = shaped.end_y
 
-    total_width = cursor_x - (chunk_start_x or 0.0)
-    anchor = block.runs[0].text_anchor if block.runs else "start"
-    if anchor == "middle":
-        shift = -total_width / 2
-    elif anchor == "end":
-        shift = -total_width
-    else:
-        shift = 0.0
-
-    if shift:
-        for shaped in shaped_runs:
-            font_units_per_user_unit = shaped.upem / shaped.run.font_size
-            shift_font_units = shift * font_units_per_user_unit
+    for anchor, start_x, runs in chunks:
+        end_x = runs[-1].end_x
+        shift = _anchor_shift(anchor, end_x - start_x)
+        if not shift:
+            continue
+        for shaped in runs:
             for glyph in shaped.glyphs:
-                glyph.pen_x += shift_font_units
+                # pen_x is in the units of whichever font the glyph uses — a
+                # fallback font (see _shape_run) can have a different upem.
+                upem = glyph.upem or shaped.upem
+                glyph.pen_x += shift * upem / shaped.run.font_size
 
     return ShapedBlock(runs=shaped_runs)

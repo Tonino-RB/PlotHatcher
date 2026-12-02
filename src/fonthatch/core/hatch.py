@@ -326,21 +326,48 @@ def _stroke_ink(line: LineString, radius: float) -> BaseGeometry:
     rather than a cheaper approximation: at quad_segs=8 the coarser round
     joins quietly closed over thin crescents at ring corners, and the top-up
     pass then never saw the ~0.2mm² of gaps they were hiding."""
-    coords = list(line.coords)
-    if len(coords) < 2:
-        return Polygon()
-    parts = [
-        LineString(chunk).buffer(radius, join_style=_JOIN_ROUND, quad_segs=_BUFFER_RESOLUTION)
-        for i in range(0, len(coords) - 1, _INK_CHUNK_POINTS)
-        if len(chunk := coords[i : i + _INK_CHUNK_POINTS + 1]) >= 2
-    ]
-    return shapely.union_all(parts, grid_size=1e-9) if parts else Polygon()
+    return _ink_of([line], radius * 2)
+
+
+def _ink_chunks(lines: list[LineString]) -> np.ndarray:
+    """Every stroke cut into overlapping chunks of ``_INK_CHUNK_POINTS``
+    segments, as one array of LineStrings — built in bulk so the buffering
+    below is a single vectorised GEOS call rather than thousands of small
+    Python-level ones (which is what made this, together with the top-up
+    scan below, most of a render's time)."""
+    coords_list, index_list = [], []
+    chunk_id = 0
+    for line in lines:
+        coords = shapely.get_coordinates(line)
+        n = len(coords)
+        if n < 2:
+            continue
+        starts = np.arange(0, n - 1, _INK_CHUNK_POINTS)
+        for start in starts:
+            chunk = coords[start : start + _INK_CHUNK_POINTS + 1]
+            coords_list.append(chunk)
+            index_list.append(np.full(len(chunk), chunk_id))
+            chunk_id += 1
+    if not coords_list:
+        return np.empty(0, dtype=object)
+    return shapely.linestrings(np.concatenate(coords_list), indices=np.concatenate(index_list))
 
 
 def _ink_of(lines: list[LineString], pen_width: float) -> BaseGeometry:
     if not lines:
         return Polygon()
-    return shapely.union_all([_stroke_ink(line, pen_width / 2) for line in lines], grid_size=1e-9)
+    chunks = _ink_chunks(lines)
+    if not len(chunks):
+        return Polygon()
+    ink = shapely.buffer(chunks, pen_width / 2, quad_segs=_BUFFER_RESOLUTION, join_style="round")
+    # Floating-point overlay, not a fixed ``grid_size``: snap-rounding made
+    # this union ~2.7x slower for differences below 1e-6 px^2, five orders
+    # of magnitude under the smallest gap _topup acts on. The grid is kept as
+    # the fallback for the rare input GEOS can't node in floating point.
+    try:
+        return shapely.union_all(ink)
+    except shapely.errors.GEOSException:
+        return shapely.union_all(ink, grid_size=1e-9)
 
 
 # --- offset rings ---------------------------------------------------------
@@ -703,6 +730,7 @@ def _zigzag(
                     spans.append([ri, x0, x1, y, False])
 
             reach = rotated.buffer(max(tol, 1e-9))
+            shapely.prepare(reach)
             paths: list[LineString] = []
             while True:
                 start = next((i for i, s in enumerate(spans) if not s[4]), None)
@@ -804,36 +832,75 @@ def _fill_angle(poly: Polygon, spacing: float) -> float:
     finding it."""
     if poly.is_empty or poly.area <= 0:
         return 0.0
+    if spacing <= 0:
+        return 0.0
+    angles = [i * 15.0 for i in range(12)]
+    starts, ends, which = _scan_rows(poly, angles, spacing)
+    if not len(starts):
+        return 0.0
+    counts = np.bincount(which, minlength=len(angles))
+    totals = np.bincount(which, weights=np.hypot(*(ends - starts).T), minlength=len(angles))
     best_angle, best_key = 0.0, None
-    for i in range(12):
-        angle = i * 15.0
-        segments = _scan_segments(poly, angle, spacing)
-        if not segments:
+    for i, angle in enumerate(angles):
+        if not counts[i]:
             continue
-        key = (len(segments), sum(s.length for s in segments))
+        key = (int(counts[i]), float(totals[i]))
         if best_key is None or key < best_key:
             best_key, best_angle = key, angle
     return best_angle
+
+
+def _scan_rows(poly: Polygon, angles, spacing: float):
+    """The plain scanlines across ``poly`` at each of ``angles``, clipped in
+    one vectorised ``intersection`` call: ``(starts, ends, angle_index)``,
+    endpoints as ``(n, 2)`` arrays in ``poly``'s own frame, in angle then row
+    order.
+
+    Rows are laid out exactly as if ``poly`` were rotated by ``-angle`` about
+    its centroid and cut by horizontal lines (the first half a ``spacing``
+    in from its extent), but the lines are built directly in the original
+    frame instead: nothing is rotated there or back, and every angle's rows
+    go through GEOS together rather than one call per angle."""
+    coords = shapely.get_coordinates(poly)
+    c = poly.centroid
+    rel = coords - (c.x, c.y)
+    lines, line_angle = [], []
+    for ai, angle in enumerate(angles):
+        theta = math.radians(angle)
+        u = np.array([math.cos(theta), math.sin(theta)])  # along the rows
+        n = np.array([-math.sin(theta), math.cos(theta)])  # across them
+        xs, ys_all = rel @ u, rel @ n
+        minx, maxx, miny, maxy = xs.min(), xs.max(), ys_all.min(), ys_all.max()
+        pad = max(maxx - minx, maxy - miny) * 0.01 + 1e-6
+        first = miny + spacing / 2
+        if first > maxy and maxy > miny:
+            first = (miny + maxy) / 2
+        if first > maxy:
+            continue
+        ys = first + spacing * np.arange(int(math.floor((maxy - first) / spacing)) + 1)
+        a = (minx - pad) * u + ys[:, None] * n + (c.x, c.y)
+        b = (maxx + pad) * u + ys[:, None] * n + (c.x, c.y)
+        lines.append(np.stack([a, b], axis=1))
+        line_angle.append(np.full(len(ys), ai))
+    if not lines:
+        return np.empty((0, 2)), np.empty((0, 2)), np.empty(0, dtype=int)
+    rows = shapely.linestrings(np.concatenate(lines))
+    parts, row_index = shapely.get_parts(shapely.intersection(poly, rows), return_index=True)
+    keep = shapely.get_type_id(parts) == 1  # LineStrings only (a tangent row clips to a point)
+    parts, row_index = parts[keep], row_index[keep]
+    if not len(parts):
+        return np.empty((0, 2)), np.empty((0, 2)), np.empty(0, dtype=int)
+    starts = shapely.get_coordinates(shapely.get_point(parts, 0))
+    ends = shapely.get_coordinates(shapely.get_point(parts, -1))
+    return starts, ends, np.concatenate(line_angle)[row_index]
 
 
 def _scan_segments(poly: Polygon, angle: float, spacing: float) -> list[LineString]:
     """Plain scanlines at ``angle``, unmerged."""
     if poly.is_empty or spacing <= 0:
         return []
-    centroid = poly.centroid
-    rotated = shapely_rotate(poly, -angle, origin=centroid, use_radians=False)
-    minx, miny, maxx, maxy = rotated.bounds
-    pad = max(maxx - minx, maxy - miny) * 0.01 + 1e-6
-    out: list[LineString] = []
-    y = miny + spacing / 2
-    if y > maxy and maxy > miny:
-        y = (miny + maxy) / 2
-    while y <= maxy:
-        clipped = rotated.intersection(LineString([(minx - pad, y), (maxx + pad, y)]))
-        for p0, p1 in _as_segments(clipped):
-            out.append(shapely_rotate(LineString([p0, p1]), angle, origin=centroid, use_radians=False))
-        y += spacing
-    return out
+    starts, ends, _ = _scan_rows(poly, [angle], spacing)
+    return list(shapely.linestrings(np.stack([starts, ends], axis=1))) if len(starts) else []
 
 
 def _lengthen(line: LineString, minimum: float, within: BaseGeometry) -> LineString:
@@ -982,6 +1049,7 @@ def _thread(
     if len(strokes) <= 1:
         return strokes
     inside = glyph.buffer(max(tol, 1e-9))
+    shapely.prepare(inside)
     limit = math.inf if max_bridge is None else max_bridge
 
     remaining = [list(s.coords) for s in strokes]
@@ -1079,6 +1147,7 @@ def _scanline_fill_single(
             near, far = (p0, p1) if d_p0 <= d_p1 else (p1, p0)
             if boundary_buffered is None:
                 boundary_buffered = rotated.buffer(max(merge_tolerance, 1e-9))
+                shapely.prepare(boundary_buffered)
             if boundary_buffered.contains(LineString([last, near])):
                 path.extend([near, far])
             else:

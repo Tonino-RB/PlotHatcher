@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="120" viewBox="0 0 200 120">
+  <g inkscape:label="1" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+    <rect x="10" y="10" width="20" height="20" fill="red"/>
+    <rect x="40" y="10" width="20" height="20" fill="none" stroke="black"/>
+  </g>
+  <g inkscape:label="2" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape">
+    <text x="80" y="30" font-size="20">Hi</text>
+    <circle cx="150" cy="20" r="10" fill="blue"/>
+  </g>
+</svg>

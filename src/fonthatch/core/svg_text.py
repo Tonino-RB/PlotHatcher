@@ -31,6 +31,8 @@ import svgelements as se
 import vpype
 from lxml import etree
 
+from .css import stylesheet_props
+
 _WS_RE = re.compile(r"\s+")
 _NUM_RE = re.compile(r"^\s*(-?[0-9.eE+-]+)")
 _LID_RE = re.compile(r"\d+")
@@ -133,12 +135,16 @@ def _parse_style(style: str) -> dict[str, str]:
 
 def _own_props(el) -> dict[str, str]:
     """Only this element's own attributes/style — never inherited — so the
-    caller can tell what's genuinely set here vs. cascaded from an ancestor."""
+    caller can tell what's genuinely set here vs. cascaded from an ancestor.
+    Cascade order: presentation attribute < ``<style>`` stylesheet rule
+    (see css.py) < inline ``style``."""
     props = {}
     for name in _INHERITED_PROPS:
         v = el.get(name)
         if v is not None:
             props[name] = v
+    sheet = stylesheet_props(el)
+    props.update({name: sheet[name] for name in _INHERITED_PROPS if name in sheet})
     style = el.get("style")
     if style:
         props.update(_parse_style(style))

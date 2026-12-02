@@ -13,12 +13,15 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import shapely
 import vpype
+from lxml import etree
 from shapely.geometry.base import BaseGeometry
 
 from .hatch import ContourMode, FillType, contour_geometry, iter_polygons
 from .outlines import GlyphOutline
 from .render import RenderMode, RenderParams, render_glyph_lines
+from .svg_text import toplevel_layer_labels
 
 DEFAULT_QUANTIZATION = vpype.convert_length("0.1mm")
 
@@ -51,6 +54,54 @@ def _outline_lines(polygon: BaseGeometry) -> list[np.ndarray]:
 
 _GlyphRenderResult = tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]
 
+OUTPUT_SIMPLIFY_TOLERANCE = vpype.convert_length("0.005mm")
+"""Douglas-Peucker tolerance applied to every output stroke. The geometry
+is built from round-join buffers tessellated at 16 segments per quarter
+circle, which leaves 17-22% of segments shorter than 0.01mm: far below what
+a pen or a plotter can resolve, but it bloats the SVG, slows every write of
+it, and makes some plotters crawl through the tiny moves. 5 microns removes
+most of those vertices (see test_layers) with nothing visible changing."""
+
+
+def _simplify_lines(lines: list[np.ndarray]) -> list[np.ndarray]:
+    """``lines`` (vpype complex arrays) simplified at
+    :data:`OUTPUT_SIMPLIFY_TOLERANCE`, in one vectorised call. A stroke that
+    would collapse to a single point (a tiny closed loop) is kept as is."""
+    if not lines:
+        return lines
+    sizes = np.array([len(line) for line in lines])
+    flat = np.concatenate(lines)
+    geoms = shapely.linestrings(
+        np.column_stack([flat.real, flat.imag]), indices=np.repeat(np.arange(len(lines)), sizes)
+    )
+    simplified = shapely.simplify(geoms, OUTPUT_SIMPLIFY_TOLERANCE, preserve_topology=False)
+    out = []
+    for original, geom in zip(lines, simplified):
+        coords = shapely.get_coordinates(geom)
+        if len(coords) < 2 or (len(original) > 2 and np.allclose(coords, coords[0])):
+            out.append(original)
+        else:
+            out.append(coords[:, 0] + 1j * coords[:, 1])
+    return out
+
+
+def _sort_lines(lc: vpype.LineCollection) -> vpype.LineCollection:
+    """Greedy nearest-endpoint ordering with reversal — ``vpype linesort``'s
+    algorithm, see ``RenderParams.optimize_travel``."""
+    if len(lc) < 3:
+        return lc
+    index = vpype.LineIndex(lc, reverse=True)
+    out = vpype.LineCollection(metadata=lc.metadata)
+    line = index.pop_front()
+    out.append(line)
+    while len(index) > 0:
+        i, reverse = index.find_nearest(line[-1])
+        line = index.pop(i)
+        if reverse:
+            line = line[::-1]
+        out.append(line)
+    return out
+
 
 def _render_one_glyph(glyph: GlyphOutline, glyph_params: RenderParams) -> _GlyphRenderResult:
     """(text_lines, contour_lines, hatched_lines) for one glyph — the unit of
@@ -77,7 +128,7 @@ def _render_one_glyph(glyph: GlyphOutline, glyph_params: RenderParams) -> _Glyph
             contour_lines = _outline_lines(contour_geom) if contour_geom is not None else []
 
     hatched_lines = render_glyph_lines(glyph, glyph_params)
-    return text_lines, contour_lines, hatched_lines
+    return text_lines, _simplify_lines(contour_lines), _simplify_lines(hatched_lines)
 
 
 def _render_cache_key(params: RenderParams) -> tuple:
@@ -100,6 +151,7 @@ def _render_cache_key(params: RenderParams) -> tuple:
         h.merge_ends,
         h.zigzag_passes,
         h.merge_tolerance,
+        h.guarantee_coverage,
         params.singleline_font,
         params.singleline_round_corners,
         params.draw_contour,
@@ -211,6 +263,11 @@ def add_text_hatched_layers(
             (contour_lc if contour_lc is not None else hatched_lc).extend(contour_lines)
         hatched_lc.extend(hatched_lines)
 
+    if render_params.optimize_travel:
+        hatched_lc = _sort_lines(hatched_lc)
+        if contour_lc is not None:
+            contour_lc = _sort_lines(contour_lc)
+
     text_id = None
     if include_text_layer:
         text_id = document.free_id()
@@ -225,6 +282,10 @@ def add_text_hatched_layers(
     # property in its "preview" view mode) — pen_width represents the
     # physical pen regardless of fill mode, so it applies in SINGLELINE too.
     document.layers[hatched_id].set_property(vpype.METADATA_FIELD_PEN_WIDTH, render_params.hatch.pen_width)
+    # Colour, like pen width, is a layer-wide property: vpype's SVG writer
+    # uses it as the layer's stroke instead of its automatic colour cycle.
+    if render_params.color:
+        document.layers[hatched_id].set_property(vpype.METADATA_FIELD_COLOR, vpype.Color(render_params.color))
 
     contour_id = None
     if contour_lc is not None:
@@ -232,6 +293,9 @@ def add_text_hatched_layers(
         document.add(contour_lc, layer_id=contour_id)
         document.layers[contour_id].set_property(vpype.METADATA_FIELD_NAME, CONTOUR_LAYER_NAME)
         document.layers[contour_id].set_property(vpype.METADATA_FIELD_PEN_WIDTH, render_params.hatch.pen_width)
+        contour_color = render_params.contour_color or render_params.color
+        if contour_color:
+            document.layers[contour_id].set_property(vpype.METADATA_FIELD_COLOR, vpype.Color(contour_color))
 
     return text_id, hatched_id, contour_id
 
@@ -264,6 +328,7 @@ def add_text_hatched_layers_per_source_layer(
     *,
     layer_render_params: dict[int, RenderParams] | None = None,
     render_cache: dict[tuple, _GlyphRenderResult] | None = None,
+    layer_labels: dict[int, str] | None = None,
 ) -> tuple[int, dict[int, tuple[int, int | None]]]:
     """Like `add_text_hatched_layers`, but gives each of the source SVG's own
     top-level layers (grouped by `GlyphOutline.run.layer_index`, same as
@@ -290,6 +355,11 @@ def add_text_hatched_layers_per_source_layer(
     `add_text_hatched_layers` supports — each layer is rendered as a single
     `add_text_hatched_layers` call with its own resolved params.
 
+    ``layer_labels`` (source layer index -> its label) names each pair
+    "<label> hatched"/"<label> contour", as ``compose.compose_svg`` names
+    its layers, so which pen goes with which layer survives into the
+    output; without it they are all just "hatched"/"contour".
+
     Returns ``(text_layer_id, {source_layer_index: (hatched_id, contour_id_or_None)})``.
     """
     text_id = _add_text_layer(document, glyph_outlines)
@@ -309,6 +379,11 @@ def add_text_hatched_layers_per_source_layer(
             render_cache=render_cache,
             include_text_layer=False,
         )
+        if layer_labels is not None:
+            label = layer_labels.get(source_layer_index, f"layer {source_layer_index}")
+            document.layers[hatched_id].set_property(vpype.METADATA_FIELD_NAME, f"{label} {HATCHED_LAYER_NAME}")
+            if contour_id is not None:
+                document.layers[contour_id].set_property(vpype.METADATA_FIELD_NAME, f"{label} {CONTOUR_LAYER_NAME}")
         layer_ids[source_layer_index] = (hatched_id, contour_id)
 
     return text_id, layer_ids
@@ -371,6 +446,7 @@ def build_document_per_layer(
     layer_render_params: dict[int, RenderParams] | None = None,
     render_cache: dict[tuple, _GlyphRenderResult] | None = None,
     base_document: vpype.Document | None = None,
+    label_layers: bool = False,
 ) -> tuple[vpype.Document, int, dict[int, tuple[int, int | None]]]:
     """Same as :func:`build_document`, but built via
     :func:`add_text_hatched_layers_per_source_layer` instead of
@@ -384,11 +460,21 @@ def build_document_per_layer(
     from scratch regardless of how cheap ``render_cache`` made the hatching
     itself.
 
+    ``label_layers`` names each generated pair after its source layer
+    ("Title hatched", ...) for output files; the vsketch GUI leaves it off
+    and keys its layer handling on the plain names.
+
     Returns ``(document, text_layer_id, {source_layer_index: (hatched_id, contour_id_or_None)})``."""
     doc = clone_document(base_document) if base_document is not None else vpype.read_multilayer_svg(
         input_svg_path, quantization=quantization
     )
+    labels = toplevel_layer_labels(etree.parse(input_svg_path).getroot()) if label_layers else None
     text_id, layer_ids = add_text_hatched_layers_per_source_layer(
-        doc, glyph_outlines, render_params, layer_render_params=layer_render_params, render_cache=render_cache
+        doc,
+        glyph_outlines,
+        render_params,
+        layer_render_params=layer_render_params,
+        render_cache=render_cache,
+        layer_labels=labels,
     )
     return doc, text_id, layer_ids
