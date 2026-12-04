@@ -1786,18 +1786,16 @@ async function saveProject({ as = false } = {}) {
   const button = $('#saveProjectBtn');
   button.disabled = true;
   try {
-    if (!state.doc.source_path) {
-      // Dropped or uploaded, so the server doesn't know where it lives yet.
-      toast(`Find ${state.doc.name} on disk, so the project can link to it.`);
-      const linked = await api(`/api/documents/${state.doc.id}/link`, { method: 'POST' });
-      if (linked.cancelled) return;
-      state.doc = linked;
-    }
+    // A dropped or uploaded SVG has no place on disk yet: the server saves a
+    // copy beside the project and links that (res.copied_svg).
     const path = as ? null : state.project?.path || null;
     const res = await api(`/api/documents/${state.doc.id}/project`, { method: 'POST', json: { project: projectSettings(), path } });
     if (!res.path) return;
+    if (res.document) state.doc = { ...state.doc, source_path: res.document.source_path };
     state.project = { path: res.path, name: basename(res.path), saved: projectKey() };
-    toast(`Saved ${basename(res.path)}.`);
+    toast(res.copied_svg
+      ? `Saved ${basename(res.path)} with a copy of the SVG beside it (${basename(res.copied_svg)}).`
+      : `Saved ${basename(res.path)}.`);
   } catch (err) {
     toast(err.message, 'error');
   } finally {

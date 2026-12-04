@@ -10,3 +10,6 @@ dist/
 
 # personal runtime output from the GUI's "save/like" action, not source
 src/fonthatch/gui/output/
+
+# built macOS app (published as a GitHub release, not in git)
+FontHatch.app/

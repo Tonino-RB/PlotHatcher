@@ -395,8 +395,6 @@ def test_uploaded_document_must_be_linked_to_the_same_file(dialog_server, tmp_pa
     srv, dialogs = dialog_server
     doc = _open(srv)
     assert doc["source_path"] is None
-    status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {}})
-    assert status == 400 and "Locate" in res["error"]
     other = tmp_path / "other.svg"
     other.write_bytes((FIXTURES / "mixed.svg").read_bytes())
     dialogs.answers.append(str(other))
@@ -422,3 +420,24 @@ def test_cancelled_dialogs(dialog_server):
     srv, dialogs = dialog_server
     dialogs.answers.append(None)
     assert _post(srv, "/api/open") == (200, {"cancelled": True})
+
+
+def test_uploaded_document_saves_with_a_copy_of_its_svg(dialog_server, tmp_path):
+    # Regression: saving a dropped/uploaded SVG used to show an Open dialog
+    # (to locate the original) instead of a Save dialog, so it never saved.
+    srv, dialogs = dialog_server
+    doc = _open(srv)
+    data = (FIXTURES / "shapes.svg").read_bytes()
+    (tmp_path / "shapes.svg").write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'/>")  # never overwritten
+    dialogs.answers.append(str(tmp_path / "poster.fonthatch"))
+    status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {"defaults": {"pen_width": 0.5}}})
+    assert status == 200, res
+    copy = tmp_path / "shapes-2.svg"
+    assert res["copied_svg"] == str(copy) and copy.read_bytes() == data
+    assert res["document"]["source_path"] == str(copy.resolve())
+    assert res["project"]["source"]["relative"] == "shapes-2.svg"
+    assert (tmp_path / "poster.fonthatch").is_file()
+    # Saving again links the same copy without writing another one.
+    status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {}, "path": res["path"]})
+    assert status == 200 and res["copied_svg"] is None
+    assert sorted(p.name for p in tmp_path.glob("*.svg")) == ["shapes-2.svg", "shapes.svg"]

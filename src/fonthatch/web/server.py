@@ -339,9 +339,7 @@ class FontHatchHandler(BaseHTTPRequestHandler):
 
     def _save_project(self, session: DocumentSession) -> None:
         body = self._json_body()
-        if session.source_path is None:
-            raise BadRequest("Locate this document's SVG on disk first, so the project can link to it.")
-        if not session.source_path.is_file():
+        if session.source_path is not None and not session.source_path.is_file():
             raise BadRequest(f"{session.name} is no longer at {session.source_path}. Relink it, then save again.")
         requested = body.get("path")
         if requested:
@@ -349,18 +347,31 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 raise BadRequest(f"A project path must end in {PROJECT_SUFFIX}.")
             target = project_path_for(requested)
         else:
+            folder = session.source_path.parent if session.source_path else None
             chosen = self._require_dialogs().ask_save(
-                f"{Path(session.name).stem}{PROJECT_SUFFIX}", str(session.source_path.parent)
+                f"{Path(session.name).stem}{PROJECT_SUFFIX}", str(folder) if folder else None
             )
             if not chosen:
                 return self._json({"path": None})
             target = project_path_for(chosen)
+        copied = None
+        if session.source_path is None:
+            # Dropped, uploaded or the sample: nowhere on disk to link to, so
+            # the SVG is written beside the project and the project links that.
+            copied = _place_svg_copy(session, target.parent)
         project = build_project(body.get("project") or {}, session.source_path, target)
         try:
             write_project(target, project)
         except OSError as exc:
             raise BadRequest(f"Couldn't save {target.name}: {exc.strerror or exc}") from None
-        return self._json({"path": str(target), "project": project})
+        return self._json(
+            {
+                "path": str(target),
+                "project": project,
+                "document": session.describe(),
+                "copied_svg": str(copied) if copied else None,
+            }
+        )
 
     def _static(self, parts: list[str]) -> None:
         target = (STATIC_DIR / "/".join(parts)).resolve()
@@ -385,6 +396,29 @@ def _folder_of(path: str | None) -> str | None:
         return None
     folder = Path(path).expanduser().parent
     return str(folder) if folder.is_dir() else None
+
+
+def _place_svg_copy(session: DocumentSession, folder: Path) -> Path:
+    """Writes the open SVG into ``folder`` under its own name and makes it the
+    document's source. An identical file already there is reused; a
+    different one is never overwritten (``name-2.svg``… instead)."""
+    data = session.path.read_bytes()
+    stem = Path(session.name).stem or "drawing"
+    for n in range(1, 1000):
+        candidate = folder / (f"{stem}.svg" if n == 1 else f"{stem}-{n}.svg")
+        try:
+            if candidate.exists():
+                if candidate.is_file() and candidate.read_bytes() == data:
+                    break
+                continue
+            candidate.write_bytes(data)
+            break
+        except OSError as exc:
+            raise BadRequest(f"Couldn't save a copy of {session.name}: {exc.strerror or exc}") from None
+    else:
+        raise BadRequest(f"Couldn't find a free name for a copy of {session.name} in {folder}.")
+    session.source_path = candidate.resolve()
+    return candidate
 
 
 class _Server(ThreadingHTTPServer):
