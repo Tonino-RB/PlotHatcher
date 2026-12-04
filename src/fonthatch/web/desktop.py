@@ -132,9 +132,11 @@ def main() -> None:
 
     def serve() -> None:
         # Imported here, not at the top: this is what triggers the font scan.
-        from .server import make_server
+        from .server import AFFINITY_PORT, _free_port, make_server
 
-        server = make_server("127.0.0.1", 0, save_file=dialogs, dialogs=dialogs)
+        # The Affinity script looks for FontHatch on AFFINITY_PORT, so take
+        # it when it's free (if it isn't, a `fonthatch-web` is probably on it).
+        server = make_server("127.0.0.1", _free_port("127.0.0.1", AFFINITY_PORT), save_file=dialogs, dialogs=dialogs)
         started["server"] = server
         port = server.server_address[1]
         threading.Thread(target=server.serve_forever, name="fonthatch-server", daemon=True).start()

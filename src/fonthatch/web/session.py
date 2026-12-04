@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -49,12 +50,22 @@ from ..core.render import RenderMode, RenderParams, normalize_color
 from ..core.shapes import ShapeRun
 from ..core.svg_output import render_svg, set_display_none
 from ..core.svg_text import _length_px, root_viewport_matrix, toplevel_layer_ids, toplevel_layer_labels
+from ..core.text_edit import (
+    EditError,
+    _layer_matrix,
+    apply_edits,
+    clear_measure_cache,
+    layout_block,
+    normalize_block,
+    read_model,
+)
 
 PX_PER_MM = 96 / 25.4
 
 MAX_SVG_BYTES = 25 * 1024 * 1024
 MAX_FONT_BYTES = 40 * 1024 * 1024
 MAX_SESSIONS = 8
+MAX_TEXT_BLOCKS = 5000
 RECENT_SETTINGS_KEPT = 12
 """How many distinct hatch-setting combinations each document keeps
 rendered glyphs for. Every value a slider lands on used to stay cached for
@@ -385,6 +396,13 @@ class DocumentSession:
         # Where the file lives on disk, when it was opened from a path rather
         # than uploaded — what a saved project links to.
         self.source_path = source_path
+        # The file as opened, never modified: the Text studio's edits are
+        # applied to it afresh each time, into ``path`` (the working copy
+        # that rendering and export read).
+        self.original = data
+        self.text_edits: list[dict] = []
+        self.text_conflicts: list[dict] = []
+        self.text_order: list[str] = apply_edits(data, []).order
         self.path.write_bytes(data)
         self.lock = threading.Lock()
         self.generation = 0
@@ -409,6 +427,110 @@ class DocumentSession:
             self.fragment_cache.clear()
             self._recent_settings.clear()
             self._base_document = None
+
+    # --- Text studio ------------------------------------------------------------
+
+    def set_text_edits(self, edits) -> None:
+        """Replaces the Text studio's edits (one entry per edited or new
+        block) and rebuilds the working copy from the original. If the
+        result can't be read, the previous edits are kept."""
+        if not isinstance(edits, list) or len(edits) > MAX_TEXT_BLOCKS:
+            raise BadRequest("The text edits must be a list of blocks.")
+        try:
+            clean = {}
+            for edit in edits:
+                block = normalize_block(edit)
+                clean[block["id"]] = block
+        except EditError as exc:
+            raise BadRequest(str(exc)) from None
+        previous = (self.text_edits, self.text_conflicts, self.text_order)
+        self._write_working(list(clean.values()))
+        try:
+            self.reload()
+        except BadRequest:
+            self._write_working(previous[0])
+            self.reload()
+            raise
+
+    def refresh_text(self) -> None:
+        """Re-lays-out the edited text (after the installed fonts changed)."""
+        if self.text_edits:
+            self._write_working(self.text_edits)
+
+    def _write_working(self, edits: list[dict]) -> None:
+        applied = apply_edits(self.original, edits)
+        with self.lock:
+            temp = self.path.with_name(f".{self.path.name}.next")
+            temp.write_bytes(applied.svg)
+            os.replace(temp, self.path)
+            self.text_edits = edits
+            self.text_conflicts = applied.conflicts
+            self.text_order = applied.order
+
+    def working_svg(self) -> bytes:
+        with self.lock:
+            return self.path.read_bytes()
+
+    def text_model(self) -> dict:
+        """Everything the Text studio draws and edits: the blocks (source
+        blocks with the edits over them, then new ones), each with its laid
+        out lines, its local → viewBox matrix and its box in viewBox units;
+        the glyph outlines of each block as SVG path data in viewBox units;
+        the layers a new block can go into."""
+        with self.lock:
+            edits, order, outlines = list(self.text_edits), list(self.text_order), list(self.outlines)
+        model = read_model(self.original, edits)
+        root = etree.fromstring(self.original, etree.XMLParser(resolve_entities=False, huge_tree=True))
+        viewport, _w, _h = root_viewport_matrix(root)
+        inverse = ~viewport
+
+        paths: dict[str, list[str]] = {}
+        bounds: dict[str, tuple] = {}
+        for glyph in outlines:
+            if isinstance(glyph.run, ShapeRun) or glyph.polygon is None or glyph.polygon.is_empty:
+                continue
+            index = glyph.run.block_index - 1
+            block_id = order[index] if 0 <= index < len(order) else ""
+            if not block_id:
+                continue
+            paths.setdefault(block_id, []).append(_polygon_path(glyph.polygon, inverse))
+            bounds[block_id] = _union_bounds(bounds.get(block_id), glyph.polygon.bounds)
+
+        import svgelements as se
+
+        blocks = []
+        for block in model["blocks"]:
+            view = se.Matrix(*block["matrix"]) * inverse
+            lines = layout_block(block)
+            box = None
+            if block["id"] in bounds:
+                box = _to_viewbox(bounds[block["id"]], inverse)
+            elif not block.get("deleted"):
+                box = _approx_box(block, lines, view)
+            blocks.append(
+                {
+                    **block,
+                    "view_matrix": [view.a, view.b, view.c, view.d, view.e, view.f],
+                    "lines": [{**line, "pieces": [list(p) for p in line["pieces"]]} for line in lines],
+                    "bbox": box,
+                }
+            )
+
+        labels = toplevel_layer_labels(root)
+        layer_ids = list(dict.fromkeys(toplevel_layer_ids(root))) or [1]
+        layers = []
+        for lid in layer_ids:
+            m = _layer_matrix(root, lid) * inverse
+            layers.append(
+                {"id": lid, "label": labels.get(lid, f"Layer {lid}"), "view_matrix": [m.a, m.b, m.c, m.d, m.e, m.f]}
+            )
+        return {
+            "blocks": blocks,
+            "edits": edits,
+            "conflicts": model["conflicts"],
+            "glyphs": {block_id: " ".join(parts) for block_id, parts in paths.items()},
+            "layers": layers,
+        }
 
     def _base(self) -> vpype.Document:
         if self._base_document is None:
@@ -456,6 +578,8 @@ class DocumentSession:
                 run = glyph.run
                 if entry["block"] is not None and entry["block"] != run.block_index:
                     entry["texts"].append("\n")
+                elif entry["block"] == run.block_index and (run.x is not None or run.y is not None):
+                    entry["texts"].append("\n")  # a new line of the same text
                 entry["block"] = run.block_index
                 entry["texts"].append(run.text)
                 key = (run.font_family, run.font_weight, run.font_style)
@@ -488,6 +612,8 @@ class DocumentSession:
             "id": self.id,
             "name": self.name,
             "source_path": str(self.source_path) if self.source_path else None,
+            "text_edited": bool(self.text_edits),
+            "text_conflicts": len(self.text_conflicts),
             "viewbox": viewbox,
             "size_px": size_px,
             "size_mm": [round(size_px[0] / PX_PER_MM, 1), round(size_px[1] / PX_PER_MM, 1)],
@@ -642,6 +768,41 @@ def _outline_bounds(outlines):
     return bounds
 
 
+def _polygon_path(geometry, inverse) -> str:
+    """A shapely (multi)polygon in document px as SVG path data in viewBox units."""
+    a, b, c, d, e, f = inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f
+    parts = []
+    polygons = getattr(geometry, "geoms", [geometry])
+    for polygon in polygons:
+        if polygon.geom_type != "Polygon":
+            continue
+        for ring in (polygon.exterior, *polygon.interiors):
+            coords = list(ring.coords)
+            if len(coords) < 3:
+                continue
+            points = [f"{a * x + c * y + e:.3f} {b * x + d * y + f:.3f}" for x, y in coords[:-1]]
+            parts.append("M" + "L".join(points) + "Z")
+    return "".join(parts)
+
+
+def _approx_box(block: dict, lines: list[dict], view) -> list[float] | None:
+    """A box for a block with no glyphs to measure (nothing typed yet, or no
+    font): from its lines, one font size tall each, in viewBox units."""
+    import svgelements as se
+
+    size = max((s["font_size"] for spans in block["paragraphs"] for s in spans), default=16.0)
+    corners = []
+    for line in lines or [{"x": block["x"], "y": block["y"], "width": 0.0}]:
+        width = max(line["width"], size * 0.6)
+        left = line["x"] - {"start": 0.0, "middle": width / 2, "end": width}[block["align"]]
+        for x in (left, left + width):
+            for y in (line["y"] - size * 0.8, line["y"] + size * 0.2):
+                corners.append(se.Point(x, y) * view)
+    xs = [p.x for p in corners]
+    ys = [p.y for p in corners]
+    return [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+
+
 def _to_viewbox(bounds, inverse) -> list[float]:
     """Document-px bounds -> viewBox-unit ``[x, y, w, h]``."""
     import svgelements as se
@@ -705,9 +866,11 @@ class SessionStore:
         path = self.fonts_dir / f"{uuid.uuid4().hex[:8]}-{name}"
         path.write_bytes(data)
         families = register_font_file(path)
+        clear_measure_cache()
         with self._lock:
             sessions = list(self._sessions.values())
         for session in sessions:
+            session.refresh_text()
             session.reload()
         return families
 
@@ -718,6 +881,12 @@ class SessionStore:
         for session in sessions:
             session.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+def font_families() -> list[str]:
+    """Every installed font family (and any added from the page), sorted."""
+    names = {entry.name for entry in fm.fontManager.ttflist if entry.name and not entry.name.startswith(".")}
+    return sorted(names, key=str.casefold)
 
 
 def hershey_font_list() -> list[dict]:

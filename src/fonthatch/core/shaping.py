@@ -71,6 +71,24 @@ class ShapedBlock:
         return self.runs[0].run.transform if self.runs else None
 
 
+_SPACES = frozenset(" \u00a0\u3000")
+# CSS: a non-zero letter-spacing turns off optional ligatures, so "fi" stays
+# two letters with the spacing between them (as browsers draw it).
+_NO_LIGATURES = {"liga": False, "clig": False, "dlig": False, "hlig": False}
+
+
+def _cluster_ends(clusters, end: int) -> dict[int, int]:
+    """Maps each cluster start to where the next cluster starts (or ``end``)."""
+    starts = sorted(set(clusters))
+    return {c: (starts[k + 1] if k + 1 < len(starts) else end) for k, c in enumerate(starts)}
+
+
+def _spacing_after(run: TextRun, start: int, stop: int) -> float:
+    """Extra advance (user units) after the cluster covering ``run.text[start:stop]``."""
+    chars = run.text[start:stop]
+    return run.letter_spacing * len(chars) + run.word_spacing * sum(ch in _SPACES for ch in chars)
+
+
 @lru_cache(maxsize=None)
 def _load_face(path: str, face_index: int) -> tuple[hb.Face, int]:
     blob = hb.Blob.from_file_path(path)
@@ -89,11 +107,13 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
     if not run.text:
         return ShapedRun(run=run, font=font_info, upem=upem, glyphs=[], end_x=cursor_x, end_y=cursor_y)
 
+    spaced = bool(run.letter_spacing or run.word_spacing)
+    features = _NO_LIGATURES if run.letter_spacing else None
     font = hb.Font(face)
     buf = hb.Buffer()
     buf.add_str(run.text)
     buf.guess_segment_properties()
-    hb.shape(font, buf)
+    hb.shape(font, buf, features)
 
     glyphs: list[ShapedGlyph] = []
     # Cursor tracked in *user* units (not font units) throughout, since a
@@ -103,6 +123,10 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
     scale = upem / run.font_size
     infos, positions = buf.glyph_infos, buf.glyph_positions
     n = len(infos)
+    ends = _cluster_ends((info.cluster for info in infos), len(run.text)) if spaced else {}
+
+    def last_of_cluster(k: int) -> bool:
+        return k + 1 >= n or infos[k + 1].cluster != infos[k].cluster
     i = 0
     while i < n:
         info, pos = infos[i], positions[i]
@@ -119,6 +143,8 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
             )
             ux += pos.x_advance / scale
             uy += pos.y_advance / scale
+            if spaced and last_of_cluster(i):
+                ux += _spacing_after(run, info.cluster, ends[info.cluster])
             i += 1
             continue
 
@@ -149,6 +175,8 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
                 )
                 ux += positions[k].x_advance / scale
                 uy += positions[k].y_advance / scale
+                if spaced and last_of_cluster(k):
+                    ux += _spacing_after(run, infos[k].cluster, ends[infos[k].cluster])
             i = j
             continue
 
@@ -157,9 +185,11 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
         fb_buf = hb.Buffer()
         fb_buf.add_str(substring)
         fb_buf.guess_segment_properties()
-        hb.shape(fb_font, fb_buf)
+        hb.shape(fb_font, fb_buf, features)
         fb_scale = fb_upem / run.font_size
-        for fb_info, fb_pos in zip(fb_buf.glyph_infos, fb_buf.glyph_positions):
+        fb_infos = fb_buf.glyph_infos
+        fb_ends = _cluster_ends((g.cluster for g in fb_infos), len(substring)) if spaced else {}
+        for m, (fb_info, fb_pos) in enumerate(zip(fb_infos, fb_buf.glyph_positions)):
             glyphs.append(
                 ShapedGlyph(
                     glyph_id=fb_info.codepoint,
@@ -174,6 +204,8 @@ def _shape_run(run: TextRun, cursor_x: float, cursor_y: float) -> ShapedRun:
             )
             ux += fb_pos.x_advance / fb_scale
             uy += fb_pos.y_advance / fb_scale
+            if spaced and (m + 1 >= len(fb_infos) or fb_infos[m + 1].cluster != fb_info.cluster):
+                ux += _spacing_after(run, start_c + fb_info.cluster, start_c + fb_ends[fb_info.cluster])
         i = j
 
     return ShapedRun(run=run, font=font_info, upem=upem, glyphs=glyphs, end_x=ux, end_y=uy)

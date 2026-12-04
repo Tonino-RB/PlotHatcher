@@ -39,7 +39,16 @@ _LID_RE = re.compile(r"\d+")
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _INKSCAPE_LABEL = "{http://www.inkscape.org/namespaces/inkscape}label"
 
-_INHERITED_PROPS = ("font-family", "font-size", "font-weight", "font-style", "text-anchor", "fill")
+_INHERITED_PROPS = (
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "text-anchor",
+    "fill",
+    "letter-spacing",
+    "word-spacing",
+)
 _DEFAULT_PROPS = {
     "font-family": "sans-serif",
     "font-size": "16",
@@ -47,6 +56,8 @@ _DEFAULT_PROPS = {
     "font-style": "normal",
     "text-anchor": "start",
     "fill": None,
+    "letter-spacing": "normal",
+    "word-spacing": "normal",
 }
 
 
@@ -76,6 +87,12 @@ class TextRun:
     viewer's native "Layer" toggle already shows for the rest of the
     document, letting the GUI's per-layer override feature group text back
     by *that* instead of by individual <text> element."""
+    letter_spacing: float = 0.0
+    """Extra space after every character, in user units (CSS
+    ``letter-spacing``; ``normal`` is 0)."""
+    word_spacing: float = 0.0
+    """Extra space after every space character, in user units, on top of
+    ``letter_spacing`` (CSS ``word-spacing``)."""
 
 
 @dataclass
@@ -117,6 +134,26 @@ def _length_px(value: str | None, default: float) -> float:
         return vpype.convert_length(value)
     except ValueError:
         return _parse_num(value) or default
+
+
+def _spacing_px(value: str | None, font_size: float) -> float:
+    """A ``letter-spacing``/``word-spacing`` value in user units. ``em`` is
+    relative to the run's own font size; ``normal`` and anything unreadable
+    mean no extra space."""
+    if not value:
+        return 0.0
+    value = value.strip().lower()
+    if value in ("normal", "inherit", "initial", "unset"):
+        return 0.0
+    if value.endswith("em") and not value.endswith("rem"):
+        number = _parse_num(value[:-2])
+        return number * font_size if number is not None else 0.0
+    if value.endswith("%"):
+        return 0.0
+    try:
+        return vpype.convert_length(value)
+    except ValueError:
+        return _parse_num(value) or 0.0
 
 
 def _collapse_ws(text: str) -> str:
@@ -298,6 +335,7 @@ def _collect_runs(
         x, y = pending["x"], pending["y"]
         if clean == "" and x is None and y is None:
             return  # contributes nothing: neither glyphs nor a cursor reset
+        font_size = _length_px(resolved.get("font-size"), 16.0)
         runs.append(
             TextRun(
                 text=clean,
@@ -306,7 +344,7 @@ def _collect_runs(
                 dx=pending["dx"],
                 dy=pending["dy"],
                 font_family=resolved.get("font-family") or "sans-serif",
-                font_size=_length_px(resolved.get("font-size"), 16.0),
+                font_size=font_size,
                 font_weight=resolved.get("font-weight") or "normal",
                 font_style=resolved.get("font-style") or "normal",
                 text_anchor=resolved.get("text-anchor") or "start",
@@ -314,6 +352,8 @@ def _collect_runs(
                 transform=node_transform,
                 block_index=block_index,
                 layer_index=layer_index,
+                letter_spacing=_spacing_px(resolved.get("letter-spacing"), font_size),
+                word_spacing=_spacing_px(resolved.get("word-spacing"), font_size),
             )
         )
         pending["x"] = None
@@ -334,7 +374,7 @@ def _collect_runs(
             make_run(child.tail)
 
 
-def _walk(el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int) -> None:
+def _walk(el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int, elements: list | None = None) -> None:
     if _local_name(el.tag) == "text":
         # _collect_runs applies el's own transform itself (it's the shared
         # entry point for the recursive text/tspan walk) — pass the
@@ -351,19 +391,33 @@ def _walk(el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int) -
         runs = [r for r in runs if r.text or r.x is not None or r.y is not None]
         if any(r.text for r in runs):
             blocks.append(TextBlock(runs=runs))
+            if elements is not None:
+                elements.append(el)
         return  # a <text> can't validly contain a nested <text>
 
     node_transform = _parse_transform(el.get("transform")) * transform
     for child in el:
-        _walk(child, node_transform, blocks, layer_index)
+        _walk(child, node_transform, blocks, layer_index, elements)
 
 
-def extract_text_blocks(svg_path: str) -> list[TextBlock]:
-    """Parse ``svg_path`` and return all text blocks in document order."""
-    root = etree.parse(svg_path).getroot()
+def _blocks_from_root(root, elements: list | None = None) -> list[TextBlock]:
     viewport_matrix, _width, _height = root_viewport_matrix(root)
     layer_ids = _toplevel_layer_ids(root)
     blocks: list[TextBlock] = []
     for i, child in enumerate(root):
-        _walk(child, viewport_matrix, blocks, layer_ids[i])
+        _walk(child, viewport_matrix, blocks, layer_ids[i], elements)
     return blocks
+
+
+def extract_text_blocks(svg_path: str) -> list[TextBlock]:
+    """Parse ``svg_path`` and return all text blocks in document order."""
+    return _blocks_from_root(etree.parse(svg_path).getroot())
+
+
+def text_elements(root) -> list[tuple]:
+    """``(<text> element, TextBlock)`` for every kept block of ``root``, in
+    the same order (and so with the same ``block_index``) as
+    ``extract_text_blocks`` — what the Text studio edits in place."""
+    elements: list = []
+    blocks = _blocks_from_root(root, elements)
+    return list(zip(elements, blocks))

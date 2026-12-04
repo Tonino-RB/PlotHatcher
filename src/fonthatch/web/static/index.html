@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
+  <script src="/static/text.js" defer></script>
 </head>
 <body>
   <div class="app" id="app" data-state="empty">
@@ -34,6 +35,10 @@
         <span class="doc-size" id="docSize"></span>
         <span class="doc-edited" id="docEdited" hidden title="The project has changes that aren’t saved yet">Edited</span>
       </div>
+      <div class="seg studio-seg" role="radiogroup" aria-label="Studio" id="studioSeg" hidden>
+        <button type="button" role="radio" data-studio="text" title="Edit the words, their style and layout (⌘1)">Text</button>
+        <button type="button" role="radio" data-studio="plot" title="Turn the text into pen strokes (⌘2)">Plot</button>
+      </div>
       <div class="topbar-actions">
         <button class="icon-btn" id="undoBtn" type="button" title="Undo (⌘Z)" aria-label="Undo" disabled>
           <svg viewBox="0 0 20 20"><path d="M7.5 5 3.5 9l4 4M4 9h7.5a4.5 4.5 0 0 1 0 9H9"/></svg>
@@ -45,6 +50,7 @@
         <button class="icon-btn" id="themeBtn" type="button" title="Switch light / dark" aria-label="Switch light or dark theme">
           <svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><path d="M10 3.5v13a6.5 6.5 0 0 0 0-13z" class="fillable"/></svg>
         </button>
+        <button class="btn" id="newBtn" type="button" title="Close this file and start a new project (⌘N)" hidden>New</button>
         <button class="btn" id="openBtn" type="button" title="Open an SVG or a FontHatch project (⌘O)">Open…</button>
         <button class="btn" id="saveProjectBtn" type="button" title="Save the settings as a project that links to this SVG (⌘S)" hidden disabled>Save project</button>
         <button class="btn primary" id="exportBtn" type="button" title="Export the plotter SVG (⌘E)" disabled>Export SVG</button>
@@ -60,6 +66,13 @@
         <ul class="layer-list" id="layerList"></ul>
         <p class="panel-empty" id="layersEmpty">Open a file to see its layers.</p>
       </section>
+      <section class="panel-section" id="textBlocksSection">
+        <div class="section-head">
+          <h2>Text</h2>
+          <span class="section-aside" id="textBlocksAside"></span>
+        </div>
+        <ul class="layer-list" id="textBlockList"></ul>
+      </section>
       <section class="panel-section" id="fontsSection" hidden>
         <div class="section-head">
           <h2>Fonts</h2>
@@ -71,6 +84,7 @@
 
     <main class="stage" id="stage" aria-label="Preview">
       <div class="artboard" id="artboard"></div>
+      <div class="artboard text-artboard" id="textArtboard"></div>
       <div class="pen-head" id="penHead" hidden></div>
       <div class="progress" id="progress" hidden></div>
       <div class="stage-busy" id="stageBusy" role="status" hidden></div>
@@ -91,13 +105,18 @@
       <div class="drop-veil" id="dropVeil" hidden><div>Drop an SVG or a project to open it, or a font file to install it</div></div>
 
       <div class="stage-toolbar" id="stageToolbar">
-        <div class="seg" role="radiogroup" aria-label="Preview mode" id="viewSeg">
+        <div class="seg text-only" role="radiogroup" aria-label="Text tool" id="textToolSeg">
+          <button type="button" role="radio" data-tool="select" title="Select and move text (V)">Select</button>
+          <button type="button" role="radio" data-tool="add" title="Click on the page to add text (T)">Add text</button>
+        </div>
+        <span class="tool-sep text-only" aria-hidden="true"></span>
+        <div class="seg plot-only" role="radiogroup" aria-label="Preview mode" id="viewSeg">
           <button type="button" data-view="ink" title="What the pen lays down, at real pen width (1)">Ink</button>
           <button type="button" data-view="paths" title="Every stroke as a hairline, coloured in drawing order (2)">Paths</button>
           <button type="button" data-view="plot" title="Replay the plot stroke by stroke (3)">Plot</button>
         </div>
-        <span class="tool-sep" aria-hidden="true"></span>
-        <label class="swatch-picker" title="Ink colour for the preview">
+        <span class="tool-sep plot-only" aria-hidden="true"></span>
+        <label class="swatch-picker plot-only" title="Ink colour for the preview">
           <span class="swatch" id="inkSwatch"></span>
           <select id="inkSelect" aria-label="Ink colour">
             <option value="#1d2b64">Blue-black</option>
@@ -108,10 +127,10 @@
             <option value="layer">Layer colours</option>
           </select>
         </label>
-        <button type="button" class="tool-toggle" id="travelToggle" title="Show pen-up moves between strokes">Travel</button>
-        <button type="button" class="tool-toggle" id="sourceToggle" title="Show the original text and shapes that the export hides (O)">Originals</button>
-        <button type="button" class="tool-toggle" id="dimToggle" title="Fade everything that isn't generated">Dim artwork</button>
-        <span class="tool-sep" aria-hidden="true"></span>
+        <button type="button" class="tool-toggle plot-only" id="travelToggle" title="Show pen-up moves between strokes">Travel</button>
+        <button type="button" class="tool-toggle plot-only" id="sourceToggle" title="Show the original text and shapes that the export hides (O)">Originals</button>
+        <button type="button" class="tool-toggle plot-only" id="dimToggle" title="Fade everything that isn't generated">Dim artwork</button>
+        <span class="tool-sep plot-only" aria-hidden="true"></span>
         <div class="zoom-group">
           <button type="button" class="icon-btn small" id="zoomOutBtn" title="Zoom out (−)" aria-label="Zoom out"><svg viewBox="0 0 20 20"><path d="M5 10h10"/></svg></button>
           <button type="button" class="zoom-label" id="zoomLabel" title="Zoom to 100% (0)">100%</button>
@@ -138,6 +157,7 @@
     </main>
 
     <aside class="panel panel-right" id="inspector" aria-label="Settings"></aside>
+    <aside class="panel panel-right" id="textInspector" aria-label="Text"></aside>
 
     <footer class="statusbar" id="statusbar">
       <div class="stat" id="statStrokes" title="Separate strokes. Each one is a pen lift."><b>–</b><span>strokes</span></div>
@@ -176,6 +196,7 @@
     </div>
   </div>
 
+  <datalist id="fontFamilies"></datalist>
   <input type="file" id="fileInput" accept=".svg,.fonthatch,image/svg+xml" hidden>
   <input type="file" id="fontInput" accept=".ttf,.otf,.ttc,.otc" hidden>
   <input type="file" id="presetInput" accept=".json,application/json" hidden>

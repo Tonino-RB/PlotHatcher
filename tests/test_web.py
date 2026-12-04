@@ -441,3 +441,158 @@ def test_uploaded_document_saves_with_a_copy_of_its_svg(dialog_server, tmp_path)
     status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {}, "path": res["path"]})
     assert status == 200 and res["copied_svg"] is None
     assert sorted(p.name for p in tmp_path.glob("*.svg")) == ["shapes-2.svg", "shapes.svg"]
+
+
+# --- Text studio ------------------------------------------------------------------
+
+
+def _text_model(srv, doc):
+    status, _, data = _request(srv, "GET", f"/api/documents/{doc['id']}/text")
+    assert status == 200, data
+    return json.loads(data)
+
+
+def _set_text(srv, doc, edits):
+    return _post(srv, f"/api/documents/{doc['id']}/text", {"edits": edits})
+
+
+def _hi_fixed(model, text="Hey"):
+    block = dict(model["blocks"][0])
+    block["paragraphs"] = [[{**block["paragraphs"][0][0], "text": text}]]
+    return block
+
+
+def test_text_model_lists_blocks_glyphs_and_layers(server):
+    doc = _open(server)
+    model = _text_model(server, doc)
+    (block,) = model["blocks"]
+    assert block["id"] == "s1" and block["layer"] == 2 and block["exact"] is True
+    assert block["paragraphs"][0][0]["text"] == "Hi"
+    assert block["lines"][0]["pieces"] == [[0, "Hi"]]
+    assert model["glyphs"]["s1"].startswith("M")
+    x, y, w, h = block["bbox"]
+    assert 78 <= x <= 84 and 10 <= y <= 20 and w > 5 and y + h <= 31
+    assert block["view_matrix"] == [1, 0, 0, 1, 0, 0]
+    assert [layer["id"] for layer in model["layers"]] == [1, 2]
+    assert model["conflicts"] == []
+
+
+def test_text_edit_changes_render_and_export_but_not_the_original(dialog_server, tmp_path):
+    srv, dialogs = dialog_server
+    svg = tmp_path / "poster.svg"
+    svg.write_bytes((FIXTURES / "shapes.svg").read_bytes())
+    dialogs.answers.append(str(svg))
+    doc = _post(srv, "/api/open")[1]["document"]
+    model = _text_model(srv, doc)
+    status, res = _set_text(srv, doc, [_hi_fixed(model)])
+    assert status == 200, res
+    assert res["document"]["text_edited"] is True
+    assert res["document"]["layers"][1]["text"] == "Hey"
+    assert res["model"]["blocks"][0]["paragraphs"][0][0]["text"] == "Hey"
+    # The export carries the edited text; the file on disk is untouched.
+    status, _, out = _request(srv, "POST", f"/api/documents/{doc['id']}/export", {"defaults": {}, "layers": {}})
+    assert status == 200 and b"Hey" in out
+    assert svg.read_bytes() == (FIXTURES / "shapes.svg").read_bytes()
+    # Download and Save as… give the edited SVG.
+    status, ctype, data = _request(srv, "GET", f"/api/documents/{doc['id']}/text/svg")
+    assert status == 200 and "svg" in ctype and b"Hey" in data
+    dialogs.answers.append(str(tmp_path / "poster-edited"))
+    status, res = _post(srv, f"/api/documents/{doc['id']}/text/save")
+    assert status == 200 and res["path"] == str(tmp_path / "poster-edited.svg")
+    assert b"Hey" in (tmp_path / "poster-edited.svg").read_bytes()
+    assert dialogs.asked[-1] == ("save", "poster-edited.svg", str(tmp_path.resolve()))
+    # Never over the original.
+    dialogs.answers.append(str(svg))
+    status, res = _post(srv, f"/api/documents/{doc['id']}/text/save")
+    assert status == 400 and "original" in res["error"]
+    # Clearing the edits brings the original back.
+    status, res = _set_text(srv, doc, [])
+    assert res["document"]["text_edited"] is False and res["document"]["layers"][1]["text"] == "Hi"
+
+
+def test_new_text_block_appears_in_its_layer(server):
+    doc = _open(server)
+    new = {"layer": 1, "x": 20, "y": 80, "paragraphs": [[{"text": "Plot me", "font_family": "Arial", "font_size": 12}]]}
+    status, res = _set_text(server, doc, [new])
+    assert status == 200, res
+    added = res["model"]["blocks"][-1]
+    assert added["id"].startswith("n") and added["source"] is None
+    assert res["model"]["glyphs"][added["id"]]
+    assert {layer["id"]: layer["text"] for layer in res["document"]["layers"]}[1] == "Plot me"
+
+
+def test_bad_text_edits_are_a_400_and_keep_the_previous_ones(server):
+    doc = _open(server)
+    model = _text_model(server, doc)
+    assert _set_text(server, doc, [_hi_fixed(model)])[0] == 200
+    status, res = _set_text(server, doc, [{"paragraphs": [[{"text": "x", "font_size": "huge"}]]}])
+    assert status == 400 and "Font size" in res["error"]
+    assert _text_model(server, doc)["blocks"][0]["paragraphs"][0][0]["text"] == "Hey"
+    assert _set_text(server, doc, "nope")[0] == 400
+
+
+def test_project_keeps_text_edits_and_reapplies_them(dialog_server, tmp_path):
+    srv, dialogs = dialog_server
+    svg = tmp_path / "poster.svg"
+    svg.write_bytes((FIXTURES / "shapes.svg").read_bytes())
+    dialogs.answers.append(str(svg))
+    doc = _post(srv, "/api/open")[1]["document"]
+    assert _set_text(srv, doc, [_hi_fixed(_text_model(srv, doc))])[0] == 200
+    dialogs.answers.append(str(tmp_path / "p.fonthatch"))
+    # Whatever the page sends as text_edits, the document's own are saved.
+    status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {"text_edits": "junk"}})
+    assert status == 200, res
+    saved = json.loads((tmp_path / "p.fonthatch").read_text())
+    assert saved["fonthatch_project"] == 2
+    assert saved["text_edits"][0]["paragraphs"][0][0]["text"] == "Hey"
+
+    dialogs.answers.append(str(tmp_path / "p.fonthatch"))
+    status, opened = _post(srv, "/api/open")
+    assert status == 200 and opened["document"]["text_edited"] is True
+    assert opened["document"]["layers"][1]["text"] == "Hey" and opened["document"]["text_conflicts"] == 0
+
+    # The SVG changed under the project: the edit is kept but reported.
+    svg.write_bytes(svg.read_bytes().replace(b">Hi<", b">Ho<"))
+    dialogs.answers.append(str(tmp_path / "p.fonthatch"))
+    status, opened = _post(srv, "/api/open")
+    assert status == 200 and opened["document"]["text_conflicts"] == 1
+    assert opened["document"]["layers"][1]["text"] == "Ho"
+
+
+def test_project_without_text_edits_stays_version_1(dialog_server, tmp_path):
+    srv, dialogs = dialog_server
+    svg = tmp_path / "poster.svg"
+    svg.write_bytes((FIXTURES / "shapes.svg").read_bytes())
+    _save_project(srv, dialogs, svg, tmp_path / "p.fonthatch")
+    assert json.loads((tmp_path / "p.fonthatch").read_text())["fonthatch_project"] == 1
+
+
+def test_uploaded_and_edited_document_saves_its_original_beside_the_project(dialog_server, tmp_path):
+    srv, dialogs = dialog_server
+    doc = _open(srv)
+    assert _set_text(srv, doc, [_hi_fixed(_text_model(srv, doc))])[0] == 200
+    dialogs.answers.append(str(tmp_path / "p.fonthatch"))
+    status, res = _post(srv, f"/api/documents/{doc['id']}/project", {"project": {}})
+    assert status == 200, res
+    assert Path(res["copied_svg"]).read_bytes() == (FIXTURES / "shapes.svg").read_bytes()
+
+
+def test_font_families_and_layer_matrices(server):
+    status, _, data = _request(server, "GET", "/api/font-families")
+    families = json.loads(data)["families"]
+    assert status == 200 and families and families == sorted(families, key=str.casefold)
+    doc = _open(server)
+    model = _text_model(server, doc)
+    assert model["edits"] == []
+    assert all(layer["view_matrix"] == [1, 0, 0, 1, 0, 0] for layer in model["layers"])
+
+
+def test_layer_summary_keeps_line_breaks_of_wrapped_text(server):
+    doc = _open(server)
+    block = dict(_text_model(server, doc)["blocks"][0])
+    block["paragraphs"] = [[{**block["paragraphs"][0][0], "text": "one two three four"}]]
+    block["width"] = 30
+    status, res = _set_text(server, doc, [block])
+    assert status == 200, res
+    text = {layer["id"]: layer["text"] for layer in res["document"]["layers"]}[2]
+    assert "\n" in text and text.replace("\n", " ") == "one two three four"

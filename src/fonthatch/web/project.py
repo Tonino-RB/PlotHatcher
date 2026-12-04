@@ -9,7 +9,8 @@ locate the file and saving the project again records the new place.
 
 The file is plain JSON. Besides the reserved keys below it holds whatever
 the UI saved (``defaults``, ``layers``, ``occult``, ``view``…): the server
-doesn't interpret settings, it only manages the link. ``defaults``,
+doesn't interpret settings, it only manages the link — and ``text_edits``,
+which it writes from the document itself and applies when it opens one. ``defaults``,
 ``layers`` and ``occult`` sit at the top level, as in a settings preset, so
 "Load settings…" accepts a project file too.
 """
@@ -25,7 +26,11 @@ from pathlib import Path
 from .session import BadRequest
 
 PROJECT_SUFFIX = ".fonthatch"
-PROJECT_VERSION = 1
+PROJECT_VERSION = 2
+"""2: may hold ``text_edits`` (the Text studio's edited and new text blocks).
+A project without them is still written as version 1, so an older FontHatch
+keeps opening it; one with them is refused there rather than opened with the
+edits silently dropped."""
 MAX_PROJECT_BYTES = 4 * 1024 * 1024
 _RESERVED = {"fonthatch_project", "saved", "source"}
 
@@ -60,7 +65,7 @@ def build_project(settings: dict, source: Path, project_path: Path) -> dict:
     except ValueError:  # another drive on Windows: no relative path exists
         relative = None
     return {
-        "fonthatch_project": PROJECT_VERSION,
+        "fonthatch_project": PROJECT_VERSION if settings.get("text_edits") else 1,
         "saved": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": {
             "name": source.name,

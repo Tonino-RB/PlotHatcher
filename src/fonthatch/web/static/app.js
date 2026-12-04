@@ -231,7 +231,7 @@ function isHatched(id) {
 }
 
 function snapshot() {
-  return clone({ defaults: state.defaults, layers: state.layers, occult: state.occult });
+  return clone({ defaults: state.defaults, layers: state.layers, occult: state.occult, textEdits: state.textEdits });
 }
 
 function record(coalesceKey = null) {
@@ -248,11 +248,14 @@ function record(coalesceKey = null) {
 }
 
 function restore(snap) {
+  const textChanged = JSON.stringify(snap.textEdits || []) !== JSON.stringify(state.textEdits);
   state.defaults = snap.defaults;
   state.layers = snap.layers;
   state.occult = snap.occult;
+  state.textEdits = snap.textEdits || [];
   state.lastRecord = { key: null, at: 0 };
   settingsChanged();
+  if (textChanged) textEditsRestored();
 }
 
 function undo() {
@@ -367,6 +370,7 @@ function adoptDocument(desc, setup = null) {
   const previous = state.doc;
   state.doc = desc;
   state.project = null;
+  state.textEdits = [];
   state.layers = {};
   state.selected = 0;
   state.hover = null;
@@ -382,9 +386,11 @@ function adoptDocument(desc, setup = null) {
   $('#artboard').replaceChildren();
   $('#app').dataset.state = 'doc';
   $('#docTitle').hidden = false;
+  $('#newBtn').hidden = false;
   $('#docSize').textContent = `${fmt(desc.size_mm[0], 1)} × ${fmt(desc.size_mm[1], 1)} mm`;
   $('#exportBtn').disabled = false;
   setup?.(desc);
+  textDocumentAdopted(desc);
   updateDocTitle();
   updateHistoryButtons();
   applyView();
@@ -397,6 +403,55 @@ function adoptDocument(desc, setup = null) {
   runRender();
 }
 
+// Closes the open file (and project) and goes back to the start screen,
+// ready for a new project. Asks first if the project has unsaved changes.
+function newProject() {
+  if (!state.doc) return;
+  if (projectEdited() && !window.confirm(`${state.project.name.replace(PROJECT_EXT, '')} has changes that aren’t saved. Close it anyway?`)) return;
+  const previous = state.doc;
+  clearTimeout(renderTimer);
+  state.render.controller?.abort();
+  state.render.seq += 1;
+  state.render.dirty = false;
+  state.render.error = null;
+  state.render.elapsed = null;
+  setBusy(false);
+  stopPlot();
+  closeMachinePopover();
+  state.doc = null;
+  state.project = null;
+  state.layers = {};
+  state.selected = 0;
+  state.hover = null;
+  state.hiddenLayers = new Set();
+  state.history = [];
+  state.future = [];
+  state.userMoved = false;
+  state.svg = null;
+  state.strokes = [];
+  state.stats = null;
+  state.layerStrokes = {};
+  textDocumentClosed();
+  $('#artboard').replaceChildren();
+  const stage = $('#stage');
+  stage.classList.remove('slow', 'panning', 'can-select');
+  for (const prop of ['backgroundImage', 'backgroundSize', 'backgroundPosition']) stage.style[prop] = '';
+  $('#app').dataset.state = 'empty';
+  $('#docTitle').hidden = true;
+  $('#newBtn').hidden = true;
+  $('#layersAside').textContent = '';
+  $('#exportBtn').disabled = true;
+  $('#saveProjectBtn').disabled = true;
+  document.title = 'FontHatch';
+  updateHistoryButtons();
+  renderLayers();
+  renderFonts();
+  syncInspector();
+  renderStats();
+  updateRenderState();
+  api(`/api/documents/${previous.id}`, { method: 'DELETE' }).catch(() => {});
+}
+
 async function refreshDocument() {
   if (!state.doc) return;
   try {
@@ -404,6 +459,7 @@ async function refreshDocument() {
     state.doc = desc;
     renderLayers();
     renderFonts();
+    textFontsChanged();
     runRender();
   } catch (err) {
     toast(err.message, 'error');
@@ -492,6 +548,8 @@ let renderTimer = 0;
 
 function scheduleRender(delay = 260) {
   if (!state.doc) return;
+  // The Text studio doesn't show the plot: render when going back to it.
+  if (state.studio === 'text') { state.text.plotStale = true; return; }
   state.render.dirty = true;
   clearTimeout(renderTimer);
   if (state.live) renderTimer = setTimeout(runRender, delay);
@@ -924,11 +982,17 @@ function stopPlot() {
 // --- pan & zoom -------------------------------------------------------------------------
 
 function layoutArtboard() {
-  if (!state.doc || !state.svg) return;
+  if (!state.doc || (!state.svg && !state.text?.svg)) return;
   const [w, h] = state.doc.size_px;
-  state.svg.style.width = `${w * state.zoom}px`;
-  state.svg.style.height = `${h * state.zoom}px`;
-  $('#artboard').style.transform = `translate(${state.panX}px, ${state.panY}px)`;
+  for (const svg of [state.svg, state.text?.svg]) {
+    if (!svg) continue;
+    svg.style.width = `${w * state.zoom}px`;
+    svg.style.height = `${h * state.zoom}px`;
+  }
+  const move = `translate(${state.panX}px, ${state.panY}px)`;
+  $('#artboard').style.transform = move;
+  $('#textArtboard').style.transform = move;
+  if (state.studio === 'text') drawTextStage(true);
   $('#zoomLabel').textContent = `${Math.round(state.zoom * 100)}%`;
   updateGrid();
   positionPenHead();
@@ -1049,7 +1113,7 @@ function bindStage() {
   let drag = null;
 
   stage.addEventListener('wheel', (e) => {
-    if (!state.svg) return;
+    if (!state.svg && !state.text.svg) return;
     e.preventDefault();
     const rect = stage.getBoundingClientRect();
     if (e.ctrlKey || e.metaKey) {
@@ -1064,13 +1128,16 @@ function bindStage() {
   }, { passive: false });
 
   stage.addEventListener('pointerdown', (e) => {
-    if (!state.svg || e.target.closest('.stage-toolbar, .player, .empty')) return;
+    const text = state.studio === 'text';
+    if (!(text ? state.text.svg : state.svg) || e.target.closest('.stage-toolbar, .player, .empty')) return;
     if (e.button !== 0 && e.button !== 1) return;
+    if (text && textPointerDown(e)) return;
     drag = { x: e.clientX, y: e.clientY, panX: state.panX, panY: state.panY, moved: false, id: e.pointerId };
     stage.setPointerCapture(e.pointerId);
   });
 
   stage.addEventListener('pointermove', (e) => {
+    if (state.studio === 'text' && state.text.drag) { textPointerMove(e); return; }
     if (drag && drag.id === e.pointerId) {
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
@@ -1087,6 +1154,7 @@ function bindStage() {
       return;
     }
     if (e.target.closest('.stage-toolbar, .player')) return;
+    if (state.studio === 'text') { textPointerMove(e); return; }
     const id = layerAt(e.clientX, e.clientY);
     stage.classList.toggle('can-select', id !== null);
     if (id !== state.hover) {
@@ -1097,17 +1165,22 @@ function bindStage() {
   });
 
   const end = (e) => {
+    if (state.studio === 'text' && textPointerUp(e)) return;
     if (!drag || drag.id !== e.pointerId) return;
     stage.classList.remove('panning');
     if (!drag.moved && e.type === 'pointerup') {
-      const id = layerAt(e.clientX, e.clientY);
-      select(id ?? 0);
+      if (state.studio === 'text') selectText(null);
+      else select(layerAt(e.clientX, e.clientY) ?? 0);
     }
     drag = null;
   };
   stage.addEventListener('pointerup', end);
   stage.addEventListener('pointercancel', end);
   stage.addEventListener('pointerleave', () => {
+    if (state.text.hover !== null && !state.text.drag) {
+      state.text.hover = null;
+      drawTextStage(true);
+    }
     if (state.hover !== null && !drag) {
       state.hover = null;
       drawOverlay();
@@ -1116,7 +1189,7 @@ function bindStage() {
   });
 
   new ResizeObserver(() => {
-    if (!state.svg) return;
+    if (!state.svg && !state.text.svg) return;
     if (!state.userMoved) fit(); else layoutArtboard();
   }).observe(stage);
 }
@@ -1617,6 +1690,9 @@ function projectSettings() {
     hidden_layers: [...state.hiddenLayers].sort((a, b) => a - b),
     ink: state.view.ink,
     machine: state.machine,
+    // The server saves the document's own edits; this makes them count
+    // towards "Edited".
+    text_edits: state.textEdits,
   };
 }
 
@@ -1675,6 +1751,7 @@ function applyProjectSettings(saved, doc) {
   state.layers = layers;
   state.hiddenLayers = new Set((saved.hidden_layers || []).map((id) => matchLayer(id, labels[id], doc)).filter((id) => id !== null));
   state.occult = { ...OCCULT_DEFAULTS, ...(saved.occult || {}) };
+  state.textEdits = Array.isArray(saved.text_edits) ? saved.text_edits : [];
   for (const key of Object.keys(MACHINE_DEFAULTS)) {
     if (Number.isFinite(saved.machine?.[key])) state.machine = { ...state.machine, [key]: saved.machine[key] };
   }
@@ -1877,6 +1954,7 @@ function isTyping(e) {
 
 function bindChrome() {
   $('#openBtn').addEventListener('click', openAny);
+  $('#newBtn').addEventListener('click', newProject);
   $('#emptyOpenBtn').addEventListener('click', openAny);
   $('#saveProjectBtn').addEventListener('click', () => saveProject());
   $('#docLink').addEventListener('click', relinkProject);
@@ -1958,6 +2036,8 @@ function bindChrome() {
     const key = e.key.toLowerCase();
     if (!$('#relinkDialog').hidden) { if (e.key === 'Escape') closeRelink(); return; }
     if (mod && key === 'o') { e.preventDefault(); openAny(); return; }
+    if (mod && key === 'n') { e.preventDefault(); newProject(); return; }
+    if (mod && (key === '1' || key === '2')) { e.preventDefault(); setStudio(key === '1' ? 'text' : 'plot'); return; }
     if (mod && key === 's') {
       e.preventDefault();
       if (state.meta?.dialogs) saveProject({ as: e.shiftKey }); else exportSvg();
@@ -1965,8 +2045,14 @@ function bindChrome() {
     }
     if (mod && key === 'e') { e.preventDefault(); exportSvg(); return; }
     if (mod && key === 'enter') { e.preventDefault(); runRender(); return; }
-    if (e.key === 'Escape') { closeMachinePopover(); if (!isTyping(e)) select(0); return; }
+    if (e.key === 'Escape') {
+      closeMachinePopover();
+      if (isTyping(e)) return;
+      if (state.studio === 'text') textKeydown(e); else select(0);
+      return;
+    }
     if (isTyping(e)) return;
+    if (state.studio === 'text' && textKeydown(e)) return;
     if (mod && key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
     if (mod && key === 'y') { e.preventDefault(); redo(); return; }
     if (mod || e.altKey || !state.svg) return;

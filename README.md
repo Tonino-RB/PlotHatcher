@@ -128,6 +128,34 @@ With every layer hatched, the export is the same file the CLI writes. Use `--por
 `--no-browser` to skip opening a tab. If the command isn't found after an update, reinstall
 with `pip install -e .`, or run `python -m fonthatch.web`.
 
+#### Text studio
+
+The **Text | Plot** switch in the top bar (⌘1 / ⌘2) opens the Text studio, for changing the
+words without going back to your design app:
+
+- fix a typo, or rewrite a text, in the editor on the right; the page shows the real letter
+  shapes the pen will draw
+- select letters or words and change their font, weight (**Bold**, ⌘B), *italic* (⌘I), size,
+  letter spacing or word spacing; with nothing selected, a change applies to the whole text
+- set a paragraph's alignment, line spacing and a wrap width (lines then break between words)
+- drag text to move it (arrow keys nudge it), **Add text** (T) and click to write new text,
+  Delete to remove one
+
+Your SVG is never changed: the edits are kept in the project (`.fonthatch`), and the Plot
+studio and Export use the edited text. **Save edited SVG as…** writes a new SVG with the
+edits. If the SVG changes after you made edits, edits whose text no longer matches are kept
+aside and listed in the Text studio rather than applied to the wrong text. Text whose letters
+are positioned one by one (some Illustrator exports) is laid out again when you edit it, so it
+can shift slightly; the studio says so before you edit it.
+
+### Affinity
+
+[`affinity/FontHatch.js`](affinity/FontHatch.js) brings the font-to-plotter step into Affinity
+by Canva (3.2+): select text or filled shapes, run **FontHatch** from the Scripts panel, and the
+hatch or single-line strokes are drawn back into the document as curves. FontHatch must be
+running (FontHatch.app or `fonthatch-web --no-browser`, on port 8765). See
+[`affinity/README.md`](affinity/README.md) for setup.
+
 ### Interactive GUI (legacy)
 
 ```bash

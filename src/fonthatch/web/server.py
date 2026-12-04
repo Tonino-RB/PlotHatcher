@@ -22,6 +22,7 @@ API (all JSON unless noted):
 - ``POST /api/documents/<id>/export`` — same body; returns the output SVG
   itself, exactly what the ``fonthatch`` CLI would write.
 - ``DELETE /api/documents/<id>``
+- ``GET  /api/font-families`` — installed font families, for the Text studio.
 - ``POST /api/fonts?name=<file>`` — body: a .ttf/.otf/.ttc. Makes it
   available to every open document (which are re-read to pick it up).
 - ``POST /api/save?name=<file>`` — body: the file's text. Only when the
@@ -47,9 +48,25 @@ can learn, so they need native dialogs (`dialogs`); ``/api/meta``'s
   it. ``changed``: the SVG differs from when the project was saved.
 - ``POST /api/documents/<id>/link`` — for a document that was uploaded:
   an Open dialog to find that same file on disk, so a project can link it.
+- ``GET  /api/affinity/ping`` and ``GET /api/affinity/hatch?file=<name>&settings=<json>
+  [&width_mm=&height_mm=]`` — for the Affinity script (see `affinity`): hatches an
+  SVG it exported into ``~/Desktop/FontHatch`` and answers the pen strokes as
+  page-relative coordinates. GET only, since Affinity scripts can't send a body.
 - ``POST /api/documents/<id>/project`` — body: ``{"project": {...settings},
   "path": <project path, or absent to ask with a Save dialog>}``. Writes
-  the project file; answers ``{"path", "project"}``.
+  the project file, with the document's text edits; answers ``{"path",
+  "project"}``.
+
+The Text studio (see `core.text_edit`; the SVG on disk is never changed):
+
+- ``GET  /api/documents/<id>/text`` — the text model: blocks, their glyph
+  outlines and boxes, and the layers a new block can go into.
+- ``POST /api/documents/<id>/text`` — body: ``{"edits": [block, …]}``, every
+  edited or new block (replacing the previous list). Answers ``{"model",
+  "document"}``.
+- ``GET  /api/documents/<id>/text/svg`` — the edited SVG, as a download.
+- ``POST /api/documents/<id>/text/save`` — a Save dialog for the edited SVG.
+  Answers ``{"path"}`` (``null`` when cancelled).
 """
 
 from __future__ import annotations
@@ -70,7 +87,7 @@ from typing import Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..core.occlusion import occult_available
-from . import previews
+from . import affinity, previews
 from .dialogs import AppleScriptDialogs, Dialogs
 from .project import (
     MAX_PROJECT_BYTES,
@@ -91,6 +108,7 @@ from .session import (
     DocumentSession,
     SessionStore,
     Superseded,
+    font_families,
     layer_params_from_json,
     occult_params_from_json,
     read_svg_file,
@@ -101,6 +119,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 _MAX_JSON_BYTES = 2 * 1024 * 1024
 _MAX_SAVE_BYTES = 512 * 1024 * 1024  # exports of dense hatching get big
+AFFINITY_PORT = 8765
+"""Where ``affinity/FontHatch.js`` looks for FontHatch: ``fonthatch-web``'s
+default port, which the desktop app also takes when it's free."""
 
 
 class _HttpError(Exception):
@@ -117,6 +138,7 @@ class FontHatchHandler(BaseHTTPRequestHandler):
     # (filename, text) -> saved path, or None if the user cancelled.
     save_file: Callable[[str, str], str | None] | None = None
     dialogs: Dialogs | None = None
+    affinity_folder: Path | None = None  # tests point this elsewhere than ~/Desktop/FontHatch
 
     # --- plumbing -------------------------------------------------------------
 
@@ -217,9 +239,22 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 }
             )
 
+        if method == "GET" and route[:1] == ["affinity"]:
+            if self.allow_remote:
+                raise _HttpError(HTTPStatus.FORBIDDEN, "The Affinity script only works on the computer running FontHatch.")
+            if route == ["affinity", "ping"]:
+                # Made here because the script can't be sure it may create folders.
+                folder = affinity.ensure_export_folder(self.affinity_folder)
+                return self._json({"fonthatch": True, "folder": str(folder)})
+            if route == ["affinity", "hatch"]:
+                return self._json(affinity.hatch_request(query, self.affinity_folder))
+
         if method == "POST" and route == ["documents"]:
             session = self.store.open(query.get("name"), self._body(MAX_SVG_BYTES))
             return self._json(session.describe(), HTTPStatus.CREATED)
+
+        if method == "GET" and route == ["font-families"]:
+            return self._json({"families": font_families()})
 
         if method == "POST" and route == ["fonts"]:
             families = self.store.add_font(query.get("name"), self._body(MAX_FONT_BYTES))
@@ -268,6 +303,8 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 return self._link(session, query)
             if method == "POST" and action == "project":
                 return self._save_project(session)
+            if action == "text":
+                return self._text(session, method, route[3:])
             if method == "POST" and action in ("render", "export"):
                 body = self._json_body()
                 defaults = body.get("defaults") or {}
@@ -319,6 +356,12 @@ class FontHatchHandler(BaseHTTPRequestHandler):
             except BadRequest as exc:  # there, but unreadable: locating another copy is the fix
                 error = str(exc)
             else:
+                if project.get("text_edits"):
+                    try:
+                        session.set_text_edits(project["text_edits"])
+                    except BadRequest as exc:
+                        self.store.close(session.id)
+                        raise BadRequest(f"The text edits in this project can't be read: {exc}") from None
                 result["document"] = session.describe()
                 result["changed"] = bool(source.get("sha256")) and source["sha256"] != sha256_file(found)
                 return result
@@ -329,7 +372,7 @@ class FontHatchHandler(BaseHTTPRequestHandler):
         chosen = self._require_dialogs().ask_open([".svg"], _folder_of(query.get("near")))
         if not chosen:
             return self._json({"cancelled": True})
-        if read_svg_file(chosen) != session.path.read_bytes():
+        if read_svg_file(chosen) != session.original:
             raise BadRequest(
                 f"{Path(chosen).name} isn't the same file as the one that's open. Pick that file, "
                 "or open the one you want to use instead."
@@ -359,7 +402,10 @@ class FontHatchHandler(BaseHTTPRequestHandler):
             # Dropped, uploaded or the sample: nowhere on disk to link to, so
             # the SVG is written beside the project and the project links that.
             copied = _place_svg_copy(session, target.parent)
-        project = build_project(body.get("project") or {}, session.source_path, target)
+        settings = {k: v for k, v in (body.get("project") or {}).items() if k != "text_edits"}
+        if session.text_edits:
+            settings["text_edits"] = session.text_edits
+        project = build_project(settings, session.source_path, target)
         try:
             write_project(target, project)
         except OSError as exc:
@@ -372,6 +418,43 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 "copied_svg": str(copied) if copied else None,
             }
         )
+
+    # --- Text studio ----------------------------------------------------------
+
+    def _text(self, session: DocumentSession, method: str, rest: list[str]) -> None:
+        if method == "GET" and not rest:
+            return self._json(session.text_model())
+        if method == "POST" and not rest:
+            body = self._json_body()
+            session.set_text_edits(body.get("edits"))
+            return self._json({"model": session.text_model(), "document": session.describe()})
+        filename = f"{Path(session.name).stem}-edited.svg"
+        if method == "GET" and rest == ["svg"]:
+            return self._send(
+                HTTPStatus.OK,
+                session.working_svg(),
+                "image/svg+xml; charset=utf-8",
+                {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+            )
+        if method == "POST" and rest == ["save"]:
+            folder = session.source_path.parent if session.source_path else None
+            chosen = self._require_dialogs().ask_save(filename, str(folder) if folder else None)
+            if not chosen:
+                return self._json({"path": None})
+            target = Path(chosen).expanduser()
+            if target.suffix.lower() != ".svg":
+                target = target.with_name(target.name + ".svg")
+            if session.source_path is not None and target.resolve() == session.source_path.resolve():
+                raise BadRequest(
+                    f"Choose another name: {target.name} is the original SVG, which FontHatch never "
+                    "changes (your edits are kept in the project)."
+                )
+            try:
+                target.write_bytes(session.working_svg())
+            except OSError as exc:
+                raise BadRequest(f"Couldn't save {target.name}: {exc.strerror or exc}") from None
+            return self._json({"path": str(target)})
+        raise _HttpError(HTTPStatus.NOT_FOUND, "Not found.")
 
     def _static(self, parts: list[str]) -> None:
         target = (STATIC_DIR / "/".join(parts)).resolve()
@@ -402,7 +485,7 @@ def _place_svg_copy(session: DocumentSession, folder: Path) -> Path:
     """Writes the open SVG into ``folder`` under its own name and makes it the
     document's source. An identical file already there is reused; a
     different one is never overwritten (``name-2.svg``… instead)."""
-    data = session.path.read_bytes()
+    data = session.original
     stem = Path(session.name).stem or "drawing"
     for n in range(1, 1000):
         candidate = folder / (f"{stem}.svg" if n == 1 else f"{stem}-{n}.svg")
@@ -438,6 +521,7 @@ def make_server(
     store: SessionStore | None = None,
     save_file: Callable[[str, str], str | None] | None = None,
     dialogs: Dialogs | None = None,
+    affinity_folder: Path | None = None,
 ) -> ThreadingHTTPServer:
     handler = type(
         "BoundFontHatchHandler",
@@ -447,6 +531,7 @@ def make_server(
             "allow_remote": host not in ("127.0.0.1", "localhost", "::1"),
             "save_file": staticmethod(save_file) if save_file else None,
             "dialogs": dialogs,
+            "affinity_folder": affinity_folder,
         },
     )
     server = _Server((host, port), handler)
@@ -469,7 +554,7 @@ def launch(argv: list[str] | None = None) -> None:
     """Entry point for the ``fonthatch-web`` console script."""
     parser = argparse.ArgumentParser(prog="fonthatch-web", description="Open the FontHatch browser UI.")
     parser.add_argument("--host", default="127.0.0.1", help="Interface to bind (default: 127.0.0.1, this machine only).")
-    parser.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765, or any free port).")
+    parser.add_argument("--port", type=int, default=AFFINITY_PORT, help="Port to listen on (default: 8765, or any free port).")
     parser.add_argument("--no-browser", action="store_true", help="Don't open a browser tab automatically.")
     args = parser.parse_args(argv)
 
