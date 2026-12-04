@@ -246,6 +246,18 @@ button:disabled { cursor: default; }
   background: var(--paper);
   box-shadow: var(--shadow-paper);
   overflow: hidden;
+  /* The drawing is the user's file, not part of the page: text in it must
+     not inherit the page's typography (tabular-nums gave its digits other
+     widths than in the file and in FontHatch's own layout). Defaults match
+     what FontHatch lays out text without a font with (16px sans-serif). */
+  font: normal 400 16px sans-serif;
+  font-variant-numeric: normal;
+  font-kerning: auto;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-transform: none;
+  white-space: normal;
+  line-height: normal;
 }
 .app[data-state="empty"] .artboard { display: none; }
 

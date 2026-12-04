@@ -22,7 +22,7 @@ import numpy as np
 import svgelements as se
 from vpype.text import FONT_NAMES, _Font, _Glyph
 
-from .shaping import ShapedGlyph, ShapedRun
+from .shaping import ShapedGlyph, ShapedRun, glyph_origin_matrix
 
 __all__ = ["FONT_NAMES", "hershey_lines_for_glyph"]
 
@@ -122,8 +122,13 @@ def hershey_lines_for_glyph(
     upem = shaped_glyph.upem or shaped_run.upem
     scale = shaped_run.run.font_size / font.max_height
     font_unit_scale = shaped_run.run.font_size / upem
-    pen_x = (shaped_glyph.pen_x + shaped_glyph.x_offset) * font_unit_scale
-    pen_y = (shaped_glyph.pen_y + shaped_glyph.y_offset) * font_unit_scale - _HERSHEY_BASELINE_Y * scale
+    origin_x = shaped_glyph.pen_x * font_unit_scale
+    origin_y = shaped_glyph.pen_y * font_unit_scale
+    # Relative to the glyph's origin (rotation pivots there); HarfBuzz's
+    # y offset points up, SVG's y down.
+    pen_x = shaped_glyph.x_offset * font_unit_scale
+    pen_y = -shaped_glyph.y_offset * font_unit_scale - _HERSHEY_BASELINE_Y * scale
+    origin = glyph_origin_matrix(shaped_glyph, origin_x, origin_y)
 
     resolved: list[tuple[_Glyph, float]] = []
     for c in chars:
@@ -148,7 +153,7 @@ def hershey_lines_for_glyph(
     for glyph, natural_width in resolved:
         tx = pen_x + advance - glyph.lt * scale
         local = se.Matrix(scale, 0, 0, scale, tx, pen_y)
-        combined = local * shaped_run.run.transform
+        combined = local * origin * shaped_run.run.transform
 
         for line in glyph.lines:
             pts = [se.Point(p.real, p.imag) * combined for p in line]

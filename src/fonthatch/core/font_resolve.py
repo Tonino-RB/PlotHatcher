@@ -14,6 +14,7 @@ from functools import lru_cache
 
 import matplotlib.font_manager as fm
 import uharfbuzz as hb
+from fontTools.ttLib import TTFont
 
 _VALID_STYLES = {"normal", "italic", "oblique"}
 
@@ -49,6 +50,10 @@ class ResolvedFont:
     path: str
     face_index: int = 0
     """Face index within a TrueType/OpenType collection (.ttc/.otc), else 0."""
+    variations: tuple = ()
+    """Variable-font axis values, ``(("wght", 700.0), …)``: a variable font
+    file holds every weight, so the weight asked for must be set on it (as
+    browsers do) or the default instance — usually Regular — is drawn."""
 
 
 def _split_family_list(font_family: str) -> list[str]:
@@ -68,6 +73,78 @@ def _normalize_style(style: str) -> str:
     return style if style in _VALID_STYLES else "normal"
 
 
+_WEIGHT_NUMBERS = {"normal": 400.0, "bold": 700.0, "bolder": 700.0, "lighter": 300.0}
+
+
+def _weight_number(weight: str) -> float:
+    return float(weight) if weight.isdigit() else _WEIGHT_NUMBERS.get(weight, 400.0)
+
+
+@lru_cache(maxsize=None)
+def _axes(path: str, face_index: int) -> dict[str, tuple[float, float, float]]:
+    """``tag -> (min, default, max)`` of a variable font's axes; ``{}`` for a static font."""
+    try:
+        font = TTFont(path, fontNumber=face_index, lazy=True)
+        if "fvar" not in font:
+            return {}
+        return {a.axisTag: (a.minValue, a.defaultValue, a.maxValue) for a in font["fvar"].axes}
+    except Exception:  # noqa: BLE001 - an unreadable font just isn't variable
+        return {}
+
+
+def _variations(path: str, face_index: int, weight: str, style: str) -> tuple:
+    axes = _axes(path, face_index)
+    out = []
+    # Only an axis on the CSS 1–1000 scale: a few old Apple fonts (Skia:
+    # 0.48–3.2) have a weight axis on a scale of their own, which a CSS
+    # weight can't be set on.
+    if "wght" in axes and axes["wght"][0] >= 1 and 100 <= axes["wght"][2] <= 1000:
+        lo, _default, hi = axes["wght"]
+        out.append(("wght", min(max(_weight_number(weight), lo), hi)))
+    if style in ("italic", "oblique") and "ital" in axes:
+        out.append(("ital", min(1.0, axes["ital"][2])))
+    return tuple(out)
+
+
+@lru_cache(maxsize=1)
+def _face_names() -> dict[str, tuple[str, int, str]]:
+    """Every installed face by its PostScript name and its full name, both
+    lower-cased: ``name -> (path, face index, family)``. Illustrator writes
+    ``font-family:'ArialMT'`` / ``'Arial-BoldMT'`` and Affinity puts the
+    PostScript name first (``'Montserrat-Bold', 'Montserrat'``): the name of
+    one exact face, which a browser on the same machine finds, but which no
+    family is called. Built once, the first time a family isn't found."""
+    names: dict[str, tuple[str, int, str]] = {}
+    for entry in fm.fontManager.ttflist:
+        index = getattr(entry, "index", 0) or 0
+        try:
+            table = TTFont(entry.fname, fontNumber=index, lazy=True)["name"]
+        except Exception:  # noqa: BLE001 - skip fonts fontTools can't read
+            continue
+        for name_id in (6, 4):
+            name = table.getDebugName(name_id)
+            if name:
+                names.setdefault(name.strip().lower(), (entry.fname, index, entry.name))
+    return names
+
+
+def _find_face(family: str, weight: str, style: str) -> tuple[str, int, str] | None:
+    """``(path, face index, family)`` for ``family`` at ``weight``/``style``,
+    by family name, else as the PostScript or full name of one face."""
+    try:
+        props = fm.FontProperties(family=family, weight=weight, style=style)
+        path = fm.findfont(props, fallback_to_default=False)
+        return str(path), getattr(path, "face_index", 0), family
+    except ValueError:
+        pass
+    if family.lower() in _GENERIC_FAMILIES:
+        return None
+    return _face_names().get(family.strip().lower())
+
+
+_GENERIC_FAMILIES = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"}
+
+
 @lru_cache(maxsize=None)
 def resolve_font(font_family: str, font_weight: str = "normal", font_style: str = "normal") -> ResolvedFont:
     """Resolve a (possibly comma-separated, CSS-style) font-family list."""
@@ -76,26 +153,27 @@ def resolve_font(font_family: str, font_weight: str = "normal", font_style: str 
     style = _normalize_style(font_style)
 
     for family in families:
-        try:
-            props = fm.FontProperties(family=family, weight=weight, style=style)
-            path = fm.findfont(props, fallback_to_default=False)
+        found = _find_face(family, weight, style)
+        if found is not None:
+            path, index, _matched = found
             return ResolvedFont(
                 requested_family=font_family,
                 matched_family=family,
-                path=str(path),
-                face_index=getattr(path, "face_index", 0),
+                path=path,
+                face_index=index,
+                variations=_variations(path, index, weight, style),
             )
-        except ValueError:
-            continue
 
     fallback_family = families[-1]
     props = fm.FontProperties(family=fallback_family, weight=weight, style=style)
     path = fm.findfont(props, fallback_to_default=True)
+    index = getattr(path, "face_index", 0)
     return ResolvedFont(
         requested_family=font_family,
         matched_family=fallback_family,
         path=str(path),
-        face_index=getattr(path, "face_index", 0),
+        face_index=index,
+        variations=_variations(str(path), index, weight, style),
     )
 
 

@@ -27,7 +27,7 @@ from fontTools.ttLib import TTFont
 from shapely.geometry.base import BaseGeometry
 
 from .geometry import combine_contours
-from .shaping import ShapedBlock, ShapedGlyph, ShapedRun
+from .shaping import ShapedBlock, ShapedGlyph, ShapedRun, glyph_origin_matrix
 from .svg_text import TextRun
 
 _CURVE_STEPS = 8
@@ -55,9 +55,13 @@ class GlyphOutline:
 
 
 @lru_cache(maxsize=None)
-def _load_glyph_set(path: str, face_index: int):
+def _load_glyph_set(path: str, face_index: int, variations: tuple = ()):
+    """The font's glyphs — for a variable font, at ``variations`` (the
+    weight asked for), not its default instance."""
     tt = TTFont(path, fontNumber=face_index, lazy=True)
-    return tt.getGlyphSet(), tt.getGlyphOrder()
+    location = dict(variations) if variations and "fvar" in tt else None
+    return tt.getGlyphSet(location=location), tt.getGlyphOrder()
+
 
 
 def _cubic_point(p0, p1, p2, p3, t):
@@ -102,15 +106,18 @@ class _FlatteningPen(BasePen):
 def _glyph_polygon(glyph_id: int, shaped_run: ShapedRun, shaped_glyph: ShapedGlyph) -> BaseGeometry | None:
     font = shaped_glyph.font or shaped_run.font
     upem = shaped_glyph.upem or shaped_run.upem
-    glyph_set, glyph_order = _load_glyph_set(font.path, font.face_index)
+    glyph_set, glyph_order = _load_glyph_set(font.path, font.face_index, font.variations)
     glyph_name = glyph_order[glyph_id]
 
     scale = shaped_run.run.font_size / upem
-    # e/f are added post-scale, so they must already be in user units: the
-    # glyph origin (pen position) translated by scale, not raw font units.
-    tx = (shaped_glyph.pen_x + shaped_glyph.x_offset) * scale
-    ty = (shaped_glyph.pen_y + shaped_glyph.y_offset) * scale
-    local = se.Matrix(scale, 0, 0, -scale, tx, ty)
+    # The glyph is drawn around its pen position (user units), offset by
+    # HarfBuzz's mark/kerning offsets — y up in the font, so subtracted
+    # from SVG's downward y — and rotated about that origin.
+    ox = (shaped_glyph.x_offset) * scale
+    oy = -(shaped_glyph.y_offset) * scale
+    local = se.Matrix(scale, 0, 0, -scale, ox, oy) * glyph_origin_matrix(
+        shaped_glyph, shaped_glyph.pen_x * scale, shaped_glyph.pen_y * scale
+    )
     combined = local * shaped_run.run.transform
 
     def point_transform(x, y):

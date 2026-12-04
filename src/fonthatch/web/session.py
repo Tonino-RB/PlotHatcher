@@ -295,6 +295,7 @@ def read_svg_file(path: str | Path) -> bytes:
 def _clear_font_caches() -> None:
     font_resolve.resolve_font.cache_clear()
     font_resolve._fallback_candidates.cache_clear()
+    font_resolve._face_names.cache_clear()
     cached = getattr(fm.FontManager, "_findfont_cached", None)
     if cached is not None and hasattr(cached, "cache_clear"):
         cached.cache_clear()
@@ -327,9 +328,8 @@ def font_status(family: str, weight: str, style: str) -> dict:
     try:
         matched_index = None
         for index, name in enumerate(families):
-            try:
-                fm.findfont(fm.FontProperties(family=name, weight=weight_n, style=style_n), fallback_to_default=False)
-            except ValueError:
+            # By family name, or as one face's PostScript/full name ("ArialMT").
+            if font_resolve._find_face(name, weight_n, style_n) is None:
                 continue
             matched_index = index
             break
@@ -578,7 +578,7 @@ class DocumentSession:
                 run = glyph.run
                 if entry["block"] is not None and entry["block"] != run.block_index:
                     entry["texts"].append("\n")
-                elif entry["block"] == run.block_index and (run.x is not None or run.y is not None):
+                elif entry["block"] == run.block_index and run.line_start:
                     entry["texts"].append("\n")  # a new line of the same text
                 entry["block"] = run.block_index
                 entry["texts"].append(run.text)

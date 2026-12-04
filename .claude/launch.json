@@ -6,6 +6,12 @@
       "runtimeExecutable": "/bin/sh",
       "runtimeArgs": ["-c", "cd \"$HOME/Library/Caches/FontHatch-build/dev\" && PYTHONPATH=src exec ../venv/bin/python -m fonthatch.web --no-browser --port 8765"],
       "port": 8765
+    },
+    {
+      "name": "fonthatch-web-src",
+      "runtimeExecutable": "/bin/sh",
+      "runtimeArgs": ["-c", "PYTHONPATH=src exec \"$HOME/Library/Caches/FontHatch-build/venv/bin/python\" -m fonthatch.web --no-browser --port 8766"],
+      "port": 8766
     }
   ]
 }

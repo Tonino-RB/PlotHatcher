@@ -50,6 +50,7 @@ from .svg_text import (
     _local_name,
     _parse_transform,
     root_viewport_matrix,
+    run_baselines,
     text_elements,
     toplevel_layer_ids,
 )
@@ -105,8 +106,10 @@ class EditError(ValueError):
 
 def block_hash(block: TextBlock) -> str:
     """Fingerprint of a source block's text, to notice that the SVG changed
-    under a saved edit."""
-    return hashlib.sha1("\x1f".join(r.text for r in block.runs).encode()).hexdigest()[:16]
+    under a saved edit. The characters only, not how the reader splits them
+    into runs (which follows positions and styles), so a change in that
+    splitting doesn't orphan edits saved in projects."""
+    return hashlib.sha1("".join(r.text for r in block.runs).encode()).hexdigest()[:16]
 
 
 def _span_from_run(run: TextRun, text: str | None = None) -> dict:
@@ -153,20 +156,22 @@ def _has_per_character_positions(el) -> bool:
 
 def _source_block(index: int, el, block: TextBlock) -> dict:
     lines: list[list[TextRun]] = []
-    for i, run in enumerate(block.runs):
-        if i == 0 or run.x is not None or run.y is not None:
+    starts: list[float] = []  # each line's baseline
+    for run, baseline in zip(block.runs, run_baselines(block.runs)):
+        if not lines or run.line_start:
             lines.append([])
+            starts.append(baseline)
         lines[-1].append(run)
 
     first = block.runs[0]
     x = (first.x or 0.0) + first.dx
-    y = (first.y or 0.0) + first.dy
+    y = starts[0]
     paragraphs = [_merge_spans([_span_from_run(r) for r in line]) for line in lines]
 
     line_height = DEFAULT_LINE_HEIGHT
-    if len(lines) > 1 and lines[1][0].y is not None:
+    if len(lines) > 1:
         size = max(s["font_size"] for s in paragraphs[1]) or 16.0
-        gap = (lines[1][0].y + lines[1][0].dy) - y
+        gap = starts[1] - y
         if gap > 0:
             line_height = gap / size
 
@@ -182,12 +187,12 @@ def _source_block(index: int, el, block: TextBlock) -> dict:
         "paragraphs": paragraphs,
         "deleted": False,
     }
-    data["exact"] = _reproduces_source(data, lines) and not _has_per_character_positions(el)
+    data["exact"] = _reproduces_source(data, lines, starts) and not _has_per_character_positions(el)
     data["matrix"] = _matrix_list(first.transform)
     return data
 
 
-def _reproduces_source(data: dict, lines: list[list[TextRun]]) -> bool:
+def _reproduces_source(data: dict, lines: list[list[TextRun]], starts: list[float]) -> bool:
     """True when re-laying-out ``data`` puts every line where the source
     had it, so editing this block won't visibly move anything."""
     for k, line in enumerate(lines):
@@ -199,7 +204,6 @@ def _reproduces_source(data: dict, lines: list[list[TextRun]]) -> bool:
         if k and (line[0].x is None or abs(line[0].x + line[0].dx - data["x"]) > 0.01):
             return False
     laid_out = layout_block(data)
-    starts = [(line[0].y or 0.0) + line[0].dy for line in lines]
     if len(laid_out) != len(starts):
         return False
     return all(abs(line["y"] - y) <= 0.01 * max(1.0, abs(y)) for line, y in zip(laid_out, starts))

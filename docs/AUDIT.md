@@ -59,3 +59,53 @@ regression test in `tests/test_regressions.py` or `tests/test_web.py`.
     editable machine speeds.
   - Also included: undo/redo, settings presets, drag and drop, keyboard shortcuts, light and
     dark themes, and a phone layout.
+
+# Text fidelity audit — December 2026
+
+Scope: does text land exactly where the file puts it, in the Text studio, the Plot studio
+and the export? Method: 48 test texts covering what Illustrator, Affinity and Inkscape
+write, laid out by FontHatch and by Chrome, compared letter by letter
+(`getStartPositionOfChar`); combining accents were checked on the drawn outlines. Before:
+29 of the 48 were misplaced, by up to 86px, and one of the three test files couldn't be read
+at all. After: 46 match Chrome within 0.05px; the other two are listed under "Left as is".
+Each fix has a test in `tests/test_fidelity.py`.
+
+## Fixed
+
+| # | Severity | Finding | Where |
+| --- | --- | --- | --- |
+| 1 | High | **Double spaces between words.** White space was collapsed per text node, not across the `<text>`: `Hello <tspan> world</tspan>` drew two spaces. Indented (pretty-printed) files gained stray spaces too. | `core/svg_text.py` |
+| 2 | High | **Hand-kerned letters moved.** `x`/`y`/`dx`/`dy` lists (one value per letter, which is how Illustrator and Affinity write manual kerning) were read as their first value only, so every other letter was placed again by the font. Units in lists (`10px 20px`) are read now too. | `core/svg_text.py` |
+| 3 | High | **Illustrator fonts fell back to DejaVu Sans.** `font-family:'ArialMT'` / `'Arial-BoldMT'` are PostScript names, not family names. Faces are now also found by PostScript and full name, both when drawing and when the font list says what's installed. | `core/font_resolve.py`, `web/session.py` |
+| 4 | High | **`em` units made the whole file unreadable.** `dy="1.2em"` (Inkscape's line spacing) or `font-size="1.5em"` raised an error: "couldn't read the text in this SVG". `em`, `ex`, `rem`, `%`, `pt`, `mm`, size keywords, `larger`/`smaller` are now resolved like CSS. | `core/svg_text.py` |
+| 5 | High | **Fonts set on a group were ignored.** Text properties inherited from `<svg>`/`<g>` (Affinity puts the font on the group) were dropped: the text fell back to 16px sans-serif. | `core/svg_text.py` |
+| 6 | Medium | **Kerning and ligatures broke at every `<tspan>`.** Colouring one letter unkerned it from its neighbours ("AV" + red "AT"). Neighbouring runs set alike are now shaped together. | `core/shaping.py` |
+| 7 | Medium | **Variable fonts drew Regular whatever the weight.** The weight asked for is now set on the font's `wght` axis, for the advances and the outlines. | `core/font_resolve.py`, `core/shaping.py`, `core/outlines.py` |
+| 8 | Medium | **Accents built from combining marks sat too low.** HarfBuzz's mark offset points up; it was added to SVG's downward y. | `core/outlines.py`, `core/singleline.py` |
+| 9 | Medium | **An empty `<tspan x y/>` moved the text after it**, and nested `dx`/`dy` were added together. Browsers do neither. | `core/svg_text.py` |
+| 10 | Medium | **Not read:** `baseline-shift` (super/sub/lengths), `rotate`, `text-transform`, the `font` shorthand, `font-kerning`, `font-variant*` (small caps, synthesized when the font has none), `font-feature-settings`; tabs and newlines under `xml:space="preserve"` were drawn as glyphs. | `core/svg_text.py`, `core/shaping.py` |
+| 11 | Low | **The preview inherited the page's typography.** The app's `font-variant-numeric: tabular-nums` changed digit widths in the drawn file. | `web/static/app.css` |
+| 12 | Low | **Text studio split hand-kerned lines into one line per letter**, and lines spaced with `dy` didn't get their line spacing. Lines now start only where the baseline moves. | `core/text_edit.py`, `web/session.py` |
+
+The Text studio's block fingerprint now hashes the characters only, so it no longer depends
+on how the reader splits a text into runs. Edits saved in a project on a text with several
+runs may be listed once as "changed in the SVG" when the project is reopened.
+
+## Left as is
+
+- **Chrome doesn't kern across a `<tspan>` when the SVG is scaled by its own size**
+  (`width`/`height` ≠ `viewBox`), which is how the Plot studio zooms. So in the Plot studio,
+  an *unhatched* original can lose a kerning pair at a `<tspan>` border (about 3px at 40px).
+  FontHatch's layout, the hatching and the export keep the kerning, as the file opened in a
+  browser and the design apps do. Zooming with a CSS transform instead would avoid it, but
+  breaks every fixed-width stroke in the viewer (`vector-effect: non-scaling-stroke`).
+- **Chrome on macOS draws Helvetica Neue at weight 300 with the Thin face**; FontHatch picks
+  Light, the face that is weight 300. Files that name the face (`HelveticaNeue-Light`) are
+  unaffected.
+- Not supported: `textPath`, `textLength`, right-to-left and vertical text, `opsz`
+  (optical size) on variable fonts.
+- Synthesized small capitals are up to 0.8px from Chrome's at 24px (rounding of the 70%
+  size).
+- Editing a text whose letters are positioned one by one lays it out again (the studio says
+  so). Two runs placed apart on one baseline (`WAVE` at x 0, `Toyota` at x 140) join up
+  when edited.

@@ -17,9 +17,22 @@ levels of tspan. ``svgelements`` is still used as a small utility (parsing
 individual ``transform`` attribute strings into matrices via ``se.Matrix``),
 just no longer for structure or ordering.
 
-Only horizontal, left-to-right, non-textPath layout is supported: multi-value
-x/y lists (per-character positioning), bidi and vertical text are out of
-scope for v1.
+Layout follows what a browser (and the design app that wrote the file) does,
+since that is what the author saw:
+
+- white space is collapsed across the whole ``<text>``, not per text node:
+  ``Hello <tspan> world</tspan>`` has one space, not two; ``xml:space=
+  "preserve"`` keeps every space and turns tabs and newlines into spaces;
+- ``x``/``y``/``dx``/``dy``/``rotate`` are lists, one value per character
+  (Illustrator and Affinity write manual kerning this way), with units
+  (``px``, ``pt``, ``mm``, ``em``…); a descendant's own value wins, and a
+  position on an element with no characters positions nothing;
+- ``font-size`` in ``em``/``%``/keywords is relative to the parent;
+  ``letter-spacing``/``word-spacing`` in ``em`` to the element declaring it;
+- ``baseline-shift``, ``text-transform``, the ``font`` shorthand,
+  ``font-kerning``, ``font-variant*`` and ``font-feature-settings``.
+
+Not supported: ``textPath``, ``textLength``, bidi and vertical text.
 """
 
 from __future__ import annotations
@@ -33,8 +46,9 @@ from lxml import etree
 
 from .css import stylesheet_props
 
-_WS_RE = re.compile(r"\s+")
 _NUM_RE = re.compile(r"^\s*(-?[0-9.eE+-]+)")
+_LENGTH_RE = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]*)$")
+_LIST_RE = re.compile(r"[\s,]+")
 _LID_RE = re.compile(r"\d+")
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _INKSCAPE_LABEL = "{http://www.inkscape.org/namespaces/inkscape}label"
@@ -48,7 +62,15 @@ _INHERITED_PROPS = (
     "fill",
     "letter-spacing",
     "word-spacing",
+    "text-transform",
+    "font-kerning",
+    "font-variant",
+    "font-variant-caps",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-feature-settings",
 )
+_OWN_PROPS = _INHERITED_PROPS + ("baseline-shift", "font")
 _DEFAULT_PROPS = {
     "font-family": "sans-serif",
     "font-size": "16",
@@ -59,6 +81,33 @@ _DEFAULT_PROPS = {
     "letter-spacing": "normal",
     "word-spacing": "normal",
 }
+DEFAULT_FONT_SIZE = 16.0
+
+# CSS absolute units, in px (96 dpi).
+_UNITS = {"": 1.0, "px": 1.0, "pt": 96 / 72, "pc": 16.0, "in": 96.0, "cm": 96 / 2.54, "mm": 96 / 25.4, "q": 96 / 101.6}
+_FONT_SIZE_KEYWORDS = {
+    "xx-small": 9.0,
+    "x-small": 10.0,
+    "small": 13.0,
+    "medium": 16.0,
+    "large": 18.0,
+    "x-large": 24.0,
+    "xx-large": 32.0,
+    "xxx-large": 48.0,
+}
+_FONT_STYLES = {"italic", "oblique"}
+_FONT_WEIGHTS = {"bold", "bolder", "lighter", *(str(w) for w in range(100, 1000, 100))}
+_FONT_STRETCHES = {
+    "ultra-condensed",
+    "extra-condensed",
+    "condensed",
+    "semi-condensed",
+    "semi-expanded",
+    "expanded",
+    "extra-expanded",
+    "ultra-expanded",
+}
+_SPACE_CHARS = " \t\n\r\f"
 
 
 @dataclass
@@ -93,6 +142,22 @@ class TextRun:
     word_spacing: float = 0.0
     """Extra space after every space character, in user units, on top of
     ``letter_spacing`` (CSS ``word-spacing``)."""
+    rotate: float = 0.0
+    """Rotation of every glyph of the run about its own origin, in degrees
+    clockwise (SVG ``rotate``). A run never mixes two rotations."""
+    baseline_shift: tuple = ()
+    """``baseline-shift`` of the run and its ancestors, as entries
+    ``("length", px)`` (positive is up) or ``("super"|"sub", family,
+    weight, style, font_size)`` — those depend on the font's own metrics,
+    so the shaper resolves them (see ``shaping.baseline_shift_px``)."""
+    features: tuple = ()
+    """OpenType features asked for by ``font-kerning``, ``font-variant*``
+    and ``font-feature-settings``, as sorted ``(tag, value)`` pairs."""
+    line_start: bool = False
+    """True for the first run of each line: the first run of the block, and
+    any run that moves to another baseline with an absolute ``x`` or ``y``
+    (a run positioned by hand on the same baseline — manual kerning — or
+    a ``dy`` superscript doesn't start a line)."""
 
 
 @dataclass
@@ -136,28 +201,145 @@ def _length_px(value: str | None, default: float) -> float:
         return _parse_num(value) or default
 
 
+def _length(token: str, em: float, percent_base: float | None) -> float | None:
+    """One CSS length in user units, or ``None`` if it isn't one. ``em`` is
+    what ``1em`` is worth; a percentage is of ``percent_base`` (``None``:
+    percentages aren't allowed here)."""
+    m = _LENGTH_RE.match(token.strip())
+    if not m:
+        return None
+    number, unit = float(m.group(1)), m.group(2).lower()
+    if unit in _UNITS:
+        return number * _UNITS[unit]
+    if unit == "em":
+        return number * em
+    if unit == "ex":
+        return number * em / 2
+    if unit == "rem":
+        return number * DEFAULT_FONT_SIZE
+    if unit == "%" and percent_base is not None:
+        return number * percent_base / 100
+    return None
+
+
+def _length_list(value: str | None, em: float, percent_base: float | None) -> list[float] | None:
+    """An ``x``/``y``/``dx``/``dy``/``rotate`` attribute: one length per
+    character. ``None`` when absent or unreadable (then it's ignored, as
+    browsers do)."""
+    if value is None:
+        return None
+    values = []
+    for token in _LIST_RE.split(value.strip()):
+        if not token:
+            continue
+        length = _length(token, em, percent_base)
+        if length is None:
+            return None
+        values.append(length)
+    return values or None
+
+
+def _font_size_px(value: str | None, parent: float) -> float:
+    """A ``font-size`` in user units: ``em``, ``%``, ``larger`` and
+    ``smaller`` are relative to the parent's size."""
+    if not value:
+        return parent
+    v = value.strip().lower()
+    if v in ("inherit", "unset"):
+        return parent
+    if v == "initial":
+        return DEFAULT_FONT_SIZE
+    if v in _FONT_SIZE_KEYWORDS:
+        return _FONT_SIZE_KEYWORDS[v]
+    if v == "larger":
+        return parent * 1.2
+    if v == "smaller":
+        return parent / 1.2
+    size = _length(v, parent, parent)
+    return size if size is not None and size > 0 else parent
+
+
 def _spacing_px(value: str | None, font_size: float) -> float:
     """A ``letter-spacing``/``word-spacing`` value in user units. ``em`` is
-    relative to the run's own font size; ``normal`` and anything unreadable
-    mean no extra space."""
+    relative to the font size of the element that declares it; ``normal``
+    and anything unreadable mean no extra space."""
     if not value:
         return 0.0
     value = value.strip().lower()
     if value in ("normal", "inherit", "initial", "unset"):
         return 0.0
-    if value.endswith("em") and not value.endswith("rem"):
-        number = _parse_num(value[:-2])
-        return number * font_size if number is not None else 0.0
-    if value.endswith("%"):
-        return 0.0
-    try:
-        return vpype.convert_length(value)
-    except ValueError:
-        return _parse_num(value) or 0.0
+    length = _length(value, font_size, None)
+    return length if length is not None else 0.0
 
 
-def _collapse_ws(text: str) -> str:
-    return _WS_RE.sub(" ", text)
+def _baseline_shift(value: str | None, props: dict, font_size: float) -> tuple:
+    if not value:
+        return ()
+    v = value.strip().lower()
+    if v in ("super", "sub"):
+        return ((v, props.get("font-family") or "sans-serif", props.get("font-weight") or "normal",
+                 props.get("font-style") or "normal", font_size),)
+    shift = _length(v, font_size, font_size)
+    return (("length", shift),) if shift else ()
+
+
+def _font_features(props: dict) -> tuple:
+    """OpenType features (``(tag, value)``, sorted) asked for by the run's
+    font properties."""
+    features: dict[str, int] = {}
+    if (props.get("font-kerning") or "").strip().lower() == "none":
+        features["kern"] = 0
+    variant = (props.get("font-variant") or "").strip().lower()
+    caps = (props.get("font-variant-caps") or "").strip().lower()
+    ligatures = (props.get("font-variant-ligatures") or "").strip().lower()
+    numeric = (props.get("font-variant-numeric") or "").strip().lower()
+    words = set(variant.split()) | set(caps.split()) | set(ligatures.split()) | set(numeric.split())
+    if "small-caps" in words or "all-small-caps" in words:
+        features["smcp"] = 1
+    if "all-small-caps" in words:
+        features["c2sc"] = 1
+    if "none" in set(ligatures.split()) or variant == "none" or "no-common-ligatures" in words:
+        features.update(liga=0, clig=0)
+    if "discretionary-ligatures" in words:
+        features["dlig"] = 1
+    for word, tag in (("oldstyle-nums", "onum"), ("lining-nums", "lnum"), ("tabular-nums", "tnum"),
+                      ("proportional-nums", "pnum"), ("slashed-zero", "zero"), ("ordinal", "ordn")):
+        if word in words:
+            features[tag] = 1
+    settings = props.get("font-feature-settings") or ""
+    for part in settings.split(","):
+        m = re.match(r"""^\s*["']([A-Za-z0-9 ]{4})["']\s*(on|off|\d+)?\s*$""", part)
+        if m:
+            value = m.group(2)
+            features[m.group(1)] = 1 if value in (None, "on") else 0 if value == "off" else int(value)
+    return tuple(sorted(features.items()))
+
+
+def _expand_font_shorthand(value: str) -> dict[str, str]:
+    """The ``font`` shorthand (``italic bold 24px/1.2 Georgia, serif``) as
+    the longhand properties it sets; ``{}`` if it can't be read."""
+    out = {"font-style": "normal", "font-variant": "normal", "font-weight": "normal"}
+    for m in re.finditer(r"\S+", value):
+        token = m.group().lower()
+        if token in _FONT_STYLES:
+            out["font-style"] = token
+        elif token == "small-caps":
+            out["font-variant"] = token
+        elif token in _FONT_WEIGHTS:
+            out["font-weight"] = token
+        elif token == "normal" or token in _FONT_STRETCHES:
+            continue
+        else:
+            size = m.group().split("/", 1)[0]
+            rest = value[m.end():].strip()
+            if rest.startswith("/"):  # "24px / 1.2 Arial"
+                rest = rest[1:].strip().split(None, 1)[1] if len(rest[1:].split(None, 1)) > 1 else ""
+            if not size or not rest:
+                return {}
+            out["font-size"] = size
+            out["font-family"] = rest
+            return out
+    return {}
 
 
 def _parse_style(style: str) -> dict[str, str]:
@@ -175,16 +357,19 @@ def _own_props(el) -> dict[str, str]:
     caller can tell what's genuinely set here vs. cascaded from an ancestor.
     Cascade order: presentation attribute < ``<style>`` stylesheet rule
     (see css.py) < inline ``style``."""
-    props = {}
-    for name in _INHERITED_PROPS:
-        v = el.get(name)
-        if v is not None:
-            props[name] = v
-    sheet = stylesheet_props(el)
-    props.update({name: sheet[name] for name in _INHERITED_PROPS if name in sheet})
+    props: dict[str, str] = {}
+
+    def add(source: dict[str, str]) -> None:
+        # The shorthand first, so longhands from the same source win.
+        if "font" in source:
+            props.update(_expand_font_shorthand(source["font"]))
+        props.update({name: v for name, v in source.items() if name in _OWN_PROPS and name != "font"})
+
+    add({name: el.get(name) for name in _OWN_PROPS if el.get(name) is not None})
+    add(stylesheet_props(el))
     style = el.get("style")
     if style:
-        props.update(_parse_style(style))
+        add(_parse_style(style))
     return props
 
 
@@ -294,101 +479,243 @@ def toplevel_layer_labels(root) -> dict[int, str]:
     return labels
 
 
-def _collect_runs(
-    el,
-    inherited: dict,
-    transform: se.Matrix,
-    preserve: bool,
-    runs: list[TextRun],
-    pending: dict,
-    block_index: int,
-    layer_index: int,
-) -> None:
-    """``pending`` carries a not-yet-applied x/y reset and accumulated dx/dy
-    down through the tree, shared (mutated in place) across the whole
-    recursive walk of one <text>. A tspan with x/y but no direct text of its
-    own — e.g. Inkscape's shape-inside wrapper, ``<tspan x=".." y=".."><tspan
-    style="...">actual text</tspan></tspan>`` — must still have that
-    position land on the first real character found anywhere in its
-    subtree, not just on its own (possibly absent) direct text."""
-    resolved = {**inherited, **_own_props(el)}
+@dataclass
+class _Positions:
+    """An element's ``x``/``y``/``dx``/``dy``/``rotate`` lists, and the index
+    of its first character among the whole ``<text>``'s characters."""
+
+    x: list[float] | None
+    y: list[float] | None
+    dx: list[float] | None
+    dy: list[float] | None
+    rotate: list[float] | None
+    start: int | None = None
+
+
+@dataclass
+class _Segment:
+    """One text node (an element's text or a child's tail) with everything
+    that styles and positions it."""
+
+    text: str
+    preserve: bool
+    props: dict
+    font_size: float
+    letter_spacing: float
+    word_spacing: float
+    transform: se.Matrix
+    chain: tuple
+    """The ``_Positions`` of every enclosing element that has any, outermost first."""
+    shift: tuple
+
+
+@dataclass
+class _Context:
+    block_index: int
+    layer_index: int
+    width: float | None
+    height: float | None
+    segments: list
+
+
+def _collect_segments(el, parent: dict, transform: se.Matrix, preserve: bool, chain: tuple, shift: tuple, ctx: _Context) -> None:
+    own = _own_props(el)
+    # letter-/word-spacing in em are computed where they're declared, then
+    # inherited as lengths (see _inherit).
+    resolved = _inherit(el, parent)
+    font_size = resolved["_font_size"]
     node_transform = _parse_transform(el.get("transform")) * transform
 
     space = el.get(_XML_SPACE)
     node_preserve = preserve if space is None else (space == "preserve")
 
-    own_x = _parse_num(el.get("x"))
-    own_y = _parse_num(el.get("y"))
-    own_dx = _parse_num(el.get("dx"))
-    own_dy = _parse_num(el.get("dy"))
-    if own_x is not None:
-        pending["x"] = own_x
-    if own_y is not None:
-        pending["y"] = own_y
-    if own_dx is not None:
-        pending["dx"] = pending["dx"] + own_dx
-    if own_dy is not None:
-        pending["dy"] = pending["dy"] + own_dy
+    lists = {
+        "x": _length_list(el.get("x"), font_size, ctx.width),
+        "y": _length_list(el.get("y"), font_size, ctx.height),
+        "dx": _length_list(el.get("dx"), font_size, ctx.width),
+        "dy": _length_list(el.get("dy"), font_size, ctx.height),
+        "rotate": _length_list(el.get("rotate"), 1.0, None),
+    }
+    if any(v is not None for v in lists.values()):
+        chain = chain + (_Positions(**lists),)
+    shift = shift + _baseline_shift(own.get("baseline-shift"), resolved, font_size)
 
-    def make_run(text: str) -> None:
-        clean = text if node_preserve else _collapse_ws(text)
-        x, y = pending["x"], pending["y"]
-        if clean == "" and x is None and y is None:
-            return  # contributes nothing: neither glyphs nor a cursor reset
-        font_size = _length_px(resolved.get("font-size"), 16.0)
-        runs.append(
-            TextRun(
-                text=clean,
-                x=x,
-                y=y,
-                dx=pending["dx"],
-                dy=pending["dy"],
-                font_family=resolved.get("font-family") or "sans-serif",
+    def add(text: str) -> None:
+        ctx.segments.append(
+            _Segment(
+                text=text,
+                preserve=node_preserve,
+                props=resolved,
                 font_size=font_size,
-                font_weight=resolved.get("font-weight") or "normal",
-                font_style=resolved.get("font-style") or "normal",
-                text_anchor=resolved.get("text-anchor") or "start",
-                fill=resolved.get("fill"),
+                letter_spacing=resolved.get("_letter", 0.0),
+                word_spacing=resolved.get("_word", 0.0),
                 transform=node_transform,
-                block_index=block_index,
-                layer_index=layer_index,
-                letter_spacing=_spacing_px(resolved.get("letter-spacing"), font_size),
-                word_spacing=_spacing_px(resolved.get("word-spacing"), font_size),
+                chain=chain,
+                shift=shift,
             )
         )
-        pending["x"] = None
-        pending["y"] = None
-        pending["dx"] = 0.0
-        pending["dy"] = 0.0
 
     if el.text:
-        make_run(el.text)
-
+        add(el.text)
     for child in el:
-        if _local_name(child.tag) == "tspan":
-            _collect_runs(child, resolved, node_transform, node_preserve, runs, pending, block_index, layer_index)
+        if _local_name(child.tag) in ("tspan", "a"):
+            _collect_segments(child, resolved, node_transform, node_preserve, chain, shift, ctx)
         if child.tail:
-            # Text after a child's closing tag belongs to *this* element's
-            # flow — no x/y of its own, it just continues the cursor (any
-            # dx/dy still pending from an empty child, however, does apply).
-            make_run(child.tail)
+            # Text after a child's closing tag belongs to *this* element.
+            add(child.tail)
 
 
-def _walk(el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int, elements: list | None = None) -> None:
+def _characters(segments: list[_Segment]) -> list[tuple[str, int]]:
+    """Every rendered character of the ``<text>``, as ``(char, segment
+    index)``, after white space processing across all its text nodes and
+    ``text-transform``."""
+    chars: list[tuple[str, int, bool]] = []  # (char, segment, collapsible space)
+    after_space = True  # leading spaces of the whole text go
+    word_start = True
+    for si, seg in enumerate(segments):
+        transform = (seg.props.get("text-transform") or "none").strip().lower()
+        for ch in seg.text:
+            if ch in _SPACE_CHARS:
+                if seg.preserve:
+                    chars.append((" ", si, False))
+                    after_space = False
+                elif not after_space:
+                    chars.append((" ", si, True))
+                    after_space = True
+                word_start = True
+                continue
+            if transform == "uppercase":
+                ch = ch.upper()
+            elif transform == "lowercase":
+                ch = ch.lower()
+            elif transform == "capitalize" and word_start:
+                ch = ch.upper()
+            for c in ch:  # upper() can lengthen ("ß" → "SS")
+                chars.append((c, si, False))
+            after_space = False
+            word_start = False
+    while chars and chars[-1][2]:
+        chars.pop()  # and so do trailing collapsible ones
+    return [(c, si) for c, si, _ in chars]
+
+
+def _value(chain: tuple, index: int, name: str) -> float | None:
+    """The innermost value an element of ``chain`` gives character
+    ``index`` for ``name``; ``rotate`` keeps its last value for the rest of
+    the element."""
+    for positions in reversed(chain):
+        values = getattr(positions, name)
+        if values is None:
+            continue
+        k = index - positions.start
+        if k < len(values):
+            return values[k]
+        if name == "rotate":
+            return values[-1]
+    return None
+
+
+def _runs_of(segments: list[_Segment], ctx: _Context) -> list[TextRun]:
+    chars = _characters(segments)
+    for index, (_ch, si) in enumerate(chars):
+        for positions in segments[si].chain:
+            if positions.start is None:
+                positions.start = index
+
+    runs: list[TextRun] = []
+    current_segment = None
+    for index, (ch, si) in enumerate(chars):
+        seg = segments[si]
+        x = _value(seg.chain, index, "x")
+        y = _value(seg.chain, index, "y")
+        dx = _value(seg.chain, index, "dx") or 0.0
+        dy = _value(seg.chain, index, "dy") or 0.0
+        rotate = _value(seg.chain, index, "rotate") or 0.0
+        if (
+            runs
+            and si == current_segment
+            and x is None
+            and y is None
+            and not dx
+            and not dy
+            and rotate == runs[-1].rotate
+        ):
+            runs[-1].text += ch
+            continue
+        current_segment = si
+        props = seg.props
+        runs.append(
+            TextRun(
+                text=ch,
+                x=x,
+                y=y,
+                dx=dx,
+                dy=dy,
+                font_family=props.get("font-family") or "sans-serif",
+                font_size=seg.font_size,
+                font_weight=props.get("font-weight") or "normal",
+                font_style=props.get("font-style") or "normal",
+                text_anchor=props.get("text-anchor") or "start",
+                fill=props.get("fill"),
+                transform=seg.transform,
+                block_index=ctx.block_index,
+                layer_index=ctx.layer_index,
+                letter_spacing=seg.letter_spacing,
+                word_spacing=seg.word_spacing,
+                rotate=rotate,
+                baseline_shift=seg.shift,
+                features=_font_features(props),
+            )
+        )
+    for run, (_y, line_start) in zip(runs, _baselines(runs)):
+        run.line_start = line_start
+    return runs
+
+
+def _baselines(runs: list[TextRun]) -> list[tuple[float, bool]]:
+    """For each run, the y its first character sits on (before any
+    baseline-shift) and whether it starts a new line (see
+    ``TextRun.line_start``)."""
+    out = []
+    y = line_y = 0.0
+    for i, run in enumerate(runs):
+        y = (run.y if run.y is not None else y) + run.dy
+        new_line = i == 0 or ((run.x is not None or run.y is not None) and abs(y - line_y) > 1e-6 * max(1.0, abs(y)))
+        if new_line:
+            line_y = y
+        out.append((y, new_line))
+    return out
+
+
+def run_baselines(runs: list[TextRun]) -> list[float]:
+    """The y each run's first character sits on, in the block's local units."""
+    return [y for y, _new in _baselines(runs)]
+
+
+def _inherit(el, parent: dict) -> dict:
+    """``parent``'s inherited text properties, updated by what ``el`` (a
+    ``<g>`` or ``<svg>`` around the text) sets: a layer group often carries
+    the font of everything in it."""
+    own = _own_props(el)
+    resolved = {**parent, **{k: v for k, v in own.items() if k in _INHERITED_PROPS}}
+    font_size = _font_size_px(own.get("font-size"), parent["_font_size"]) if "font-size" in own else parent["_font_size"]
+    resolved["_font_size"] = font_size
+    if "letter-spacing" in own:
+        resolved["_letter"] = _spacing_px(own["letter-spacing"], font_size)
+    if "word-spacing" in own:
+        resolved["_word"] = _spacing_px(own["word-spacing"], font_size)
+    return resolved
+
+
+def _walk(
+    el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int, elements: list | None, size, parent: dict
+) -> None:
     if _local_name(el.tag) == "text":
-        # _collect_runs applies el's own transform itself (it's the shared
-        # entry point for the recursive text/tspan walk) — pass the
-        # ancestor transform as-is, not pre-multiplied by el's own here too.
-        runs: list[TextRun] = []
-        preserve = el.get(_XML_SPACE) == "preserve"
-        pending = {"x": None, "y": None, "dx": 0.0, "dy": 0.0}
-        # 1-based, and only counting blocks actually kept below (a <text>
-        # with no real text is discarded, not numbered).
-        _collect_runs(el, _DEFAULT_PROPS, transform, preserve, runs, pending, len(blocks) + 1, layer_index)
-        if runs:
-            runs[0].text = runs[0].text.lstrip(" ") if not preserve else runs[0].text
-            runs[-1].text = runs[-1].text.rstrip(" ") if not preserve else runs[-1].text
-        runs = [r for r in runs if r.text or r.x is not None or r.y is not None]
+        ctx = _Context(block_index=len(blocks) + 1, layer_index=layer_index, width=size[0], height=size[1], segments=[])
+        _collect_segments(el, parent, transform, False, (), (), ctx)
+        runs = _runs_of(ctx.segments, ctx)
+        # 1-based, and only counting blocks actually kept (a <text> with no
+        # real text is discarded, not numbered).
         if any(r.text for r in runs):
             blocks.append(TextBlock(runs=runs))
             if elements is not None:
@@ -396,17 +723,32 @@ def _walk(el, transform: se.Matrix, blocks: list[TextBlock], layer_index: int, e
         return  # a <text> can't validly contain a nested <text>
 
     node_transform = _parse_transform(el.get("transform")) * transform
+    inherited = _inherit(el, parent)
     for child in el:
-        _walk(child, node_transform, blocks, layer_index, elements)
+        _walk(child, node_transform, blocks, layer_index, elements, size, inherited)
 
 
 def _blocks_from_root(root, elements: list | None = None) -> list[TextBlock]:
     viewport_matrix, _width, _height = root_viewport_matrix(root)
     layer_ids = _toplevel_layer_ids(root)
     blocks: list[TextBlock] = []
+    size = _viewbox_size(root)
+    inherited = _inherit(root, {**_DEFAULT_PROPS, "_font_size": DEFAULT_FONT_SIZE})
     for i, child in enumerate(root):
-        _walk(child, viewport_matrix, blocks, layer_ids[i], elements)
+        _walk(child, viewport_matrix, blocks, layer_ids[i], elements, size, inherited)
     return blocks
+
+
+def _viewbox_size(root) -> tuple[float | None, float | None]:
+    """What a percentage ``x``/``y`` is relative to: the viewBox size, else
+    the document's own width/height."""
+    parts = re.split(r"[ ,]+", (root.get("viewBox") or "").strip())
+    if len(parts) == 4:
+        try:
+            return float(parts[2]), float(parts[3])
+        except ValueError:
+            pass
+    return _length(root.get("width") or "", DEFAULT_FONT_SIZE, None), _length(root.get("height") or "", DEFAULT_FONT_SIZE, None)
 
 
 def extract_text_blocks(svg_path: str) -> list[TextBlock]:
