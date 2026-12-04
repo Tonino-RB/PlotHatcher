@@ -4,7 +4,7 @@
 #   packaging/macos/build_app.sh
 #
 # Everything happens in ~/Library/Caches/FontHatch-build, outside this
-# (OneDrive-synced) project folder: its own fresh virtualenv, a copy of the
+# (possibly cloud-synced) project folder: its own fresh virtualenv, a copy of the
 # source, and the PyInstaller output. Nothing is installed globally and the
 # project's own .venv is never touched. The finished app is copied to
 # ~/Applications/FontHatch.app.

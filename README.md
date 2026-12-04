@@ -151,10 +151,11 @@ can shift slightly; the studio says so before you edit it.
 ### Affinity
 
 [`affinity/FontHatch.js`](affinity/FontHatch.js) brings the font-to-plotter step into Affinity
-by Canva (3.2+): select text, run **FontHatch** from the Scripts panel, and the
-hatch or single-line strokes are drawn back into the document as curves. FontHatch must be
-running (FontHatch.app or `fonthatch-web --no-browser`, on port 8765). See
-[`affinity/README.md`](affinity/README.md) for setup.
+by Canva (3.2+): select a text box, or some characters in one, run **FontHatch** from the
+Scripts panel, and the hatch or single-line strokes are drawn back into the document as curves.
+FontHatch must be running on the same computer (port 8765). The installers in
+[`affinity/install/`](affinity/install) set that up on macOS and Windows. See
+[`affinity/README.md`](affinity/README.md) for what it needs and how to install it.
 
 ### Interactive GUI (legacy)
 
