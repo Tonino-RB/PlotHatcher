@@ -208,14 +208,12 @@ def main(
     across_layers,
     keep_occulted,
 ):
-    """Replace every <text> element, and every closed, filled non-text shape
-    (<rect>/<circle>/<ellipse>/<polygon>/<polyline>/<path>), in INPUT_SVG
-    with hatch-filled (or single-stroke-font-substituted — text only, a
-    shape has no font glyph to substitute) pen strokes, inside the same
-    top-level layer (with --contour-separate-layer, the outlines go on a
+    """Replace every <text> element in INPUT_SVG with hatch-filled (or
+    single-stroke-font-substituted) pen strokes, inside the same top-level
+    layer (with --contour-separate-layer, the outlines go on a
     "<layer> contour" layer right after it). Everything else in INPUT_SVG —
-    styling, other layers, structure, any shape left stroke-only
-    (fill:none) — passes through to OUTPUT_SVG completely unchanged.
+    styling, shapes, strokes, other layers, structure — passes through to
+    OUTPUT_SVG completely unchanged.
 
     --occult is the exception to that last sentence: hiding what sits behind
     the text means cutting it, and only line geometry can be cut, so an

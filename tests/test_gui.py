@@ -564,11 +564,9 @@ def _write_shapes_svg(path: Path) -> None:
     )
 
 
-def test_layer_picker_includes_a_shapes_only_layer(tmp_path):
-    """A layer with no <text> at all — only a closed, filled shape — must
-    still show up as a selectable entry in the selected_layer dropdown
-    (`_LAYER_LABELS_ATTR`, rebuilt by `_cached_glyph_outlines` on every
-    file load), not just layers that happen to contain text."""
+def test_layer_picker_lists_only_layers_with_text(tmp_path):
+    """Shapes are never hatched, so a shapes-only layer has nothing to pick
+    and a layer's label counts no shapes."""
     src = tmp_path / "shapes.svg"
     _write_shapes_svg(src)
 
@@ -577,17 +575,12 @@ def test_layer_picker_includes_a_shapes_only_layer(tmp_path):
     FontHatchSketch.execute(finalize=True)
 
     selected_layer_param = FontHatchSketch.selected_layer
-    assert selected_layer_param.choices == (0, 1, 2)
+    assert selected_layer_param.choices == (0, 2)
     labels = getattr(selected_layer_param, sketch_module._LAYER_LABELS_ATTR)
-    assert labels[1] == "1 — +1 shape"
-    assert labels[2] == "2 — Hi (+1 shape)"
+    assert labels[2] == "2 — Hi"
 
 
-def test_export_replaces_original_filled_shape_with_its_hatching(tmp_path):
-    """Mirrors test_export_replaces_original_text_with_a_visible_hatched_layer,
-    but for a closed, filled shape instead of <text> — the shape's own
-    layer must get a real "hatched" group in place of the original <rect>,
-    exactly like <text>."""
+def test_export_keeps_original_filled_shapes(tmp_path):
     src = tmp_path / "shapes.svg"
     _write_shapes_svg(src)
 
@@ -599,12 +592,11 @@ def test_export_replaces_original_filled_shape_with_its_hatching(tmp_path):
     svg_text = sketch.export_full_document()
     sketch._write_output(svg_text)
 
-    written = out_path.read_text()
-    assert list(_exported_hatched_group(written, layer_id=1))
     from lxml import etree
 
-    root = etree.fromstring(written.encode("utf-8"))
-    assert not [el for el in root.iter() if el.tag.endswith("}rect")]
+    root = etree.fromstring(out_path.read_text().encode("utf-8"))
+    assert not [el for el in root.iter() if el.get("id") == "fonthatch-hatched-1"]
+    assert [el.get("fill") for el in root.iter() if el.tag.endswith("}rect")]
 
 
 def _layer_names(sketch) -> list[str | None]:

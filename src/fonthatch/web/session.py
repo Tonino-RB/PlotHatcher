@@ -606,7 +606,7 @@ class DocumentSession:
 
         warnings = []
         if not layers:
-            warnings.append("No text or filled shapes found — there's nothing in this file to hatch.")
+            warnings.append("No text found — there's nothing in this file to hatch.")
 
         return {
             "id": self.id,

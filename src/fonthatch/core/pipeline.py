@@ -16,7 +16,6 @@ from .occlusion import OccultParams, apply_occlusion
 from .outlines import GlyphOutline, extract_outlines
 from .render import RenderMode, RenderParams
 from .shaping import shape_block
-from .shapes import extract_shape_outlines
 from .svg_output import render_svg
 from .svg_text import extract_text_blocks
 
@@ -38,18 +37,14 @@ def extract_glyph_outlines(input_svg_path: str) -> list[GlyphOutline]:
 
 
 def extract_all_outlines(input_svg_path: str) -> list[GlyphOutline]:
-    """Every hatchable outline in `input_svg_path`: `extract_glyph_outlines`'s
-    `<text>` glyphs, plus one per closed, filled non-text shape (see
-    `shapes.py`). Both flow through the rest of the pipeline (layer
-    grouping, hatch/contour rendering, the GUI's layer picker) identically
-    from here on, since a shape outline's `run` (a `shapes.ShapeRun`)
-    duck-types as the `TextRun` the rest of the pipeline expects (see
-    `outlines.GlyphOutline`). Only safe where the original is hidden once
-    hatched — see `extract_glyph_outlines`'s docstring for why the vpype
-    plugin uses that one instead of this one."""
-    outlines = extract_glyph_outlines(input_svg_path)
-    outlines.extend(extract_shape_outlines(input_svg_path))
-    return outlines
+    """Every hatchable outline in `input_svg_path`: the `<text>` glyphs only.
+
+    Non-text elements are never hatched, outlined or removed, whatever their
+    fill: a design app often exports a stroke as a filled outline path (an
+    Affinity brush stroke, an expanded stroke), and hatching that would draw
+    its contour where the author drew a single line. `shapes.py` can still
+    extract filled shapes, but nothing in the pipeline uses it."""
+    return extract_glyph_outlines(input_svg_path)
 
 
 def _normalize_params(params: RenderParams | HatchParams) -> RenderParams:

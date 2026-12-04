@@ -78,11 +78,14 @@ def test_cross_origin_post_is_refused(server):
 def test_open_describes_layers_and_fonts(server):
     doc = _open(server)
     layers = {layer["id"]: layer for layer in doc["layers"]}
-    assert layers[1]["shapes"] == 1 and layers[1]["glyphs"] == 0
-    assert layers[2]["text"] == "Hi" and layers[2]["shapes"] == 1
-    assert layers[1]["bbox"] == pytest.approx([10, 10, 20, 20])
+    assert 1 not in layers  # shapes only: nothing in it is ever hatched
+    assert layers[2]["text"] == "Hi" and layers[2]["shapes"] == 0
     assert doc["viewbox"] == [0, 0, 200, 120]
     assert doc["fonts"] and doc["fonts"][0]["status"] in {"ok", "substituted", "missing"}
+
+
+def _layer_text(document, layer_id):
+    return {layer["id"]: layer["text"] for layer in document["layers"]}[layer_id]
 
 
 def _render(server, doc, body):
@@ -95,12 +98,12 @@ def test_render_marks_generated_layers_and_hidden_originals(server):
     doc = _open(server)
     root = _render(server, doc, {"defaults": {}, "layers": {"1": {}, "2": {}}})
     kinds = [(el.get("data-fh-kind"), el.get("data-fh-layer")) for el in root.iter() if el.get("data-fh-kind")]
-    assert ("hatched", "1") in kinds and ("hatched", "2") in kinds
+    assert ("hatched", "2") in kinds and ("hatched", "1") not in kinds
     originals = [etree.QName(el).localname for el in root.iter() if el.get("data-fh-original")]
-    assert sorted(originals) == ["circle", "rect", "text"]
+    assert originals == ["text"]  # shapes are never replaced
     # the hatching sits inside its source layer, which is marked as its host
     hosts = [el for el in root if el.get("data-fh-host")]
-    assert len(hosts) == 2
+    assert len(hosts) == 1
 
 
 def test_only_layers_with_their_own_settings_are_hatched(server):
@@ -110,7 +113,7 @@ def test_only_layers_with_their_own_settings_are_hatched(server):
 
     root = _render(server, doc, {"defaults": {}, "layers": {"2": {}}})
     assert {el.get("data-fh-layer") for el in root.iter() if el.get("data-fh-kind")} == {"2"}
-    assert sorted(etree.QName(el).localname for el in root.iter() if el.get("data-fh-original")) == ["circle", "text"]
+    assert sorted(etree.QName(el).localname for el in root.iter() if el.get("data-fh-original")) == ["text"]
 
 
 def _canonical(xml: bytes) -> bytes:
@@ -129,7 +132,8 @@ def test_untouched_layers_export_exactly_as_they_were(server):
     assert etree.tostring(exported[0], method="c14n") == etree.tostring(original[0], method="c14n")  # layer 1 untouched
     layer2 = exported[1]
     assert layer2.get("{http://www.inkscape.org/namespaces/inkscape}label") == "2"  # replaced in place, same layer
-    assert not [el for el in layer2.iter() if etree.QName(el).localname in ("text", "circle")]
+    assert not [el for el in layer2.iter() if etree.QName(el).localname == "text"]
+    assert [el for el in layer2.iter() if etree.QName(el).localname == "circle"]  # shapes stay
     assert [el.get("id") for el in layer2 if el.get("id")] == ["fonthatch-hatched-2"]
     assert len(exported) == len(original)  # no extra layers
 
@@ -160,8 +164,8 @@ def test_layer_override_only_changes_that_layer(server):
     assert status == 200
     root = etree.fromstring(data)
     kept = {etree.QName(el).localname + (el.get("fill") or "") for el in root.iter()}
-    assert "rectred" not in kept  # hatched layer 1: replaced
-    assert "circleblue" in kept  # single-line layer 2 draws no shapes, so its circle stays
+    assert "rectred" in kept  # shapes are never replaced, even on a hatched layer
+    assert "circleblue" in kept
     assert "text" not in kept
 
 
@@ -487,7 +491,7 @@ def test_text_edit_changes_render_and_export_but_not_the_original(dialog_server,
     status, res = _set_text(srv, doc, [_hi_fixed(model)])
     assert status == 200, res
     assert res["document"]["text_edited"] is True
-    assert res["document"]["layers"][1]["text"] == "Hey"
+    assert _layer_text(res["document"], 2) == "Hey"
     assert res["model"]["blocks"][0]["paragraphs"][0][0]["text"] == "Hey"
     # The export carries the edited text; the file on disk is untouched.
     status, _, out = _request(srv, "POST", f"/api/documents/{doc['id']}/export", {"defaults": {}, "layers": {}})
@@ -507,7 +511,7 @@ def test_text_edit_changes_render_and_export_but_not_the_original(dialog_server,
     assert status == 400 and "original" in res["error"]
     # Clearing the edits brings the original back.
     status, res = _set_text(srv, doc, [])
-    assert res["document"]["text_edited"] is False and res["document"]["layers"][1]["text"] == "Hi"
+    assert res["document"]["text_edited"] is False and _layer_text(res["document"], 2) == "Hi"
 
 
 def test_new_text_block_appears_in_its_layer(server):
@@ -549,14 +553,14 @@ def test_project_keeps_text_edits_and_reapplies_them(dialog_server, tmp_path):
     dialogs.answers.append(str(tmp_path / "p.fonthatch"))
     status, opened = _post(srv, "/api/open")
     assert status == 200 and opened["document"]["text_edited"] is True
-    assert opened["document"]["layers"][1]["text"] == "Hey" and opened["document"]["text_conflicts"] == 0
+    assert _layer_text(opened["document"], 2) == "Hey" and opened["document"]["text_conflicts"] == 0
 
     # The SVG changed under the project: the edit is kept but reported.
     svg.write_bytes(svg.read_bytes().replace(b">Hi<", b">Ho<"))
     dialogs.answers.append(str(tmp_path / "p.fonthatch"))
     status, opened = _post(srv, "/api/open")
     assert status == 200 and opened["document"]["text_conflicts"] == 1
-    assert opened["document"]["layers"][1]["text"] == "Ho"
+    assert _layer_text(opened["document"], 2) == "Ho"
 
 
 def test_project_without_text_edits_stays_version_1(dialog_server, tmp_path):

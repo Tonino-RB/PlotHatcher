@@ -7,10 +7,10 @@ substitutions, built on [vpype](https://github.com/abey79/vpype) and
 The input SVG is read and written back as-is — every shape, group, gradient, and the document's
 own layer structure and labels pass through untouched, compatible with files from Inkscape,
 Illustrator, Affinity, and Figma. Only the layers you hatch change, and they are replaced in
-place rather than duplicated: their `<text>` elements and filled shapes are removed and the pen
+place rather than duplicated: their `<text>` elements are removed and the pen
 strokes go into that same layer, keeping its name, position and everything else in it (with
 `--contour-separate-layer`, the outlines get a "`<layer>` contour" layer of their own right
-after it, for a second pen). The CLI hatches every layer that has text or filled shapes; the
+after it, for a second pen). Shapes and strokes are never changed. The CLI hatches every layer that has text; the
 browser UI and FontHatch.app hatch only the layers you choose. In hatch mode, each glyph keeps its true outline while its interior is filled with one of
 several plotter-friendly patterns; in singleline mode, glyphs are replaced with a Hershey-style
 single-stroke font. The output is a real plotter file — the same pipeline the CLI and specimen
@@ -151,7 +151,7 @@ can shift slightly; the studio says so before you edit it.
 ### Affinity
 
 [`affinity/FontHatch.js`](affinity/FontHatch.js) brings the font-to-plotter step into Affinity
-by Canva (3.2+): select text or filled shapes, run **FontHatch** from the Scripts panel, and the
+by Canva (3.2+): select text, run **FontHatch** from the Scripts panel, and the
 hatch or single-line strokes are drawn back into the document as curves. FontHatch must be
 running (FontHatch.app or `fonthatch-web --no-browser`, on port 8765). See
 [`affinity/README.md`](affinity/README.md) for setup.

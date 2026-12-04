@@ -61,22 +61,24 @@ def test_singleline_mode_keeps_filled_shapes_visible():
     assert "display:none" not in (styles["circle:blue"] or "")
 
 
-def test_hatch_mode_still_replaces_filled_shapes():
+def test_hatch_mode_leaves_filled_shapes_alone():
+    """Only text is replaced: a filled path is often a stroke exported as an
+    outline (an Affinity brush stroke), and hatching it drew its contour."""
     styles = _styles(process_svg_to_string(str(FIXTURES / "shapes.svg"), RenderParams(mode=RenderMode.HATCH)))
-    assert "rect:red" not in styles
-    assert "circle:blue" not in styles
+    assert "display:none" not in (styles["rect:red"] or "")
+    assert "display:none" not in (styles["circle:blue"] or "")
 
 
-def test_per_layer_singleline_only_keeps_that_layers_shapes():
-    """Layer 2 (text + blue circle) goes singleline; layer 1 (red rect) stays hatched."""
+def test_per_layer_modes_keep_every_shape():
+    """Layer 2 (text + blue circle) goes singleline; layer 1 (red rect) is hatched."""
     svg = process_svg_to_string(
         str(FIXTURES / "shapes.svg"),
         RenderParams(hatch=HatchParams(fill_type=FillType.LINES)),
         layer_render_params={2: RenderParams(mode=RenderMode.SINGLELINE)},
     )
     styles = _styles(svg)
-    assert "rect:red" not in styles  # hatched, so replaced
-    assert "display:none" not in (styles["circle:blue"] or "")  # singleline draws no shapes: kept
+    assert "display:none" not in (styles["rect:red"] or "")
+    assert "display:none" not in (styles["circle:blue"] or "")
 
 
 def test_stylesheet_classes_are_applied_like_illustrator_exports():
@@ -101,4 +103,4 @@ def test_stylesheet_frame_stays_visible_in_output():
     root = etree.fromstring(svg.encode("utf-8"))
     frame = next(el for el in root.iter() if el.get("class") == "st0")
     assert "display:none" not in (frame.get("style") or "")
-    assert not any(el.get("class") == "st2" for el in root.iter())  # the filled circle was replaced
+    assert any(el.get("class") == "st2" for el in root.iter())  # the filled circle is kept as it was

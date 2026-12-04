@@ -4,14 +4,20 @@ Affinity's scripting runtime can't run Python and can't POST a request body,
 and its scripts may only touch files on the Desktop. So the script exports
 its selection as an SVG into ``~/Desktop/FontHatch/``, then asks a running
 FontHatch with a plain GET naming that file, the settings (as JSON in the
-query string) and, optionally, the selection's physical size. It gets back
-the pen strokes as plain coordinates and draws them itself as Affinity
-curves — scripts have no way to import an SVG either.
+query string) and the document's DPI. It gets back the pen strokes as plain
+coordinates and draws them itself as Affinity curves — scripts have no way
+to import an SVG either.
 
-Coordinates are returned as fractions of the exported SVG's page (0..1 on
-each axis, y down), with the pen width as a fraction of the page width. The
-script lays them over the selection's own bounding box, so nothing here
-needs to know which units Affinity works in.
+Coordinates are in the exported SVG's own user units (its viewBox space).
+Affinity writes those as its spread units, shifted so the selection's base
+box starts at the viewBox origin, so the script only has to add that box's
+origin back. Its viewBox is rounded to whole units, which is why this isn't
+done as fractions of the page: stretched over the unrounded box, they would
+drift by up to a unit.
+
+``dpi`` says how many of those units make an inch, so millimetre settings
+(spacing, pen width) come out at their real size: Affinity writes
+``width="100%"``, which says nothing about it.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ import vpype
 from lxml import etree
 
 from ..core.layers import add_text_hatched_layers
-from ..core.pipeline import extract_all_outlines
+from ..core.pipeline import extract_glyph_outlines
 from ..core.render import RenderParams
 from ..core.svg_text import root_viewport_matrix
 from .session import BadRequest, read_svg_file, render_params_from_json, validate_svg_bytes
@@ -35,8 +41,8 @@ EXPORT_FOLDER_NAME = "FontHatch"
 """The Desktop subfolder the Affinity script exports into. The only folder
 ``/api/affinity/hatch`` reads from."""
 
-_MAX_SIZE_MM = 10_000.0
-_DECIMALS = 6
+_MAX_DPI = 100_000.0
+_DECIMALS = 4
 
 
 EXPORT_PREFIX = "affinity-"
@@ -71,83 +77,79 @@ def resolve_export(name: str | None, folder: Path | None = None) -> Path:
     return path
 
 
-def _size_mm(value: str | None, key: str) -> float | None:
+def _dpi(value: str | None) -> float | None:
     if value in (None, ""):
         return None
     try:
         number = float(value)
     except ValueError:
-        raise BadRequest(f"{key} must be a number of millimetres") from None
-    if not (0 < number <= _MAX_SIZE_MM):
-        raise BadRequest(f"{key} must be between 0 and {_MAX_SIZE_MM:g} mm")
+        raise BadRequest("dpi must be a number") from None
+    if not (0 < number <= _MAX_DPI):
+        raise BadRequest(f"dpi must be between 0 and {_MAX_DPI:g}")
     return number
 
 
-def _with_physical_size(data: bytes, width_mm: float | None, height_mm: float | None) -> bytes:
-    """``data`` with its root ``width``/``height`` set to the selection's real
-    size, so spacing and pen width in millimetres come out right whatever
-    resolution Affinity wrote the SVG at. The viewBox (and so the drawing)
-    is left alone."""
-    if width_mm is None and height_mm is None:
+def _parser() -> etree.XMLParser:
+    return etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)
+
+
+def _viewbox(root) -> list[float]:
+    try:
+        vb = [float(v) for v in (root.get("viewBox") or "").replace(",", " ").split()]
+    except ValueError:
+        vb = []
+    if len(vb) != 4 or vb[2] <= 0 or vb[3] <= 0:
+        raise BadRequest("The exported SVG has no usable viewBox, so its strokes can't be placed.")
+    return vb
+
+
+def _at_dpi(data: bytes, dpi: float | None) -> bytes:
+    """``data`` with its root ``width``/``height`` set so that ``dpi`` user
+    units make an inch. The viewBox (and so the drawing) is left alone."""
+    if dpi is None:
         return data
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)
-    root = etree.fromstring(data, parser)
-    if not root.get("viewBox"):
-        raise BadRequest("The exported SVG has no viewBox, so it can't be resized to the selection.")
-    vb = [float(v) for v in root.get("viewBox").replace(",", " ").split()]
-    if width_mm is None:
-        width_mm = height_mm * vb[2] / vb[3]
-    if height_mm is None:
-        height_mm = width_mm * vb[3] / vb[2]
-    root.set("width", f"{width_mm:.6g}mm")
-    root.set("height", f"{height_mm:.6g}mm")
+    root = etree.fromstring(data, _parser())
+    vb = _viewbox(root)
+    root.set("width", f"{vb[2] / dpi:.8g}in")
+    root.set("height", f"{vb[3] / dpi:.8g}in")
     return etree.tostring(root, xml_declaration=True, encoding="utf-8")
 
 
-def _page_size_px(path: str) -> tuple[float, float]:
-    root = etree.parse(path, etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)).getroot()
-    _matrix, width, height = root_viewport_matrix(root)
-    if width <= 0 or height <= 0:
-        raise BadRequest("The exported SVG has no usable viewBox, so its strokes can't be placed.")
-    return width, height
-
-
-def _strokes(lc: vpype.LineCollection | None, width: float, height: float) -> list[list[list[float]]]:
+def _strokes(lc: vpype.LineCollection | None, matrix) -> list[list[list[float]]]:
+    """vpype's document px -> viewBox user units (``matrix`` maps the other way)."""
     if lc is None:
         return []
+    sx, sy, ex, ey = matrix.a, matrix.d, matrix.e, matrix.f
     out = []
     for line in lc:
         if len(line) < 2:
             continue
-        pts = np.column_stack([line.real / width, line.imag / height]).round(_DECIMALS)
+        pts = np.column_stack([(line.real - ex) / sx, (line.imag - ey) / sy]).round(_DECIMALS)
         out.append(pts.tolist())
     return out
 
 
-def hatch_export(
-    path: Path,
-    settings: dict | None,
-    *,
-    width_mm: float | None = None,
-    height_mm: float | None = None,
-) -> dict:
-    """Hatches every text run and filled shape in the exported SVG at
-    ``path`` and returns the strokes (see module docstring)::
+def hatch_export(path: Path, settings: dict | None, *, dpi: float | None = None) -> dict:
+    """Hatches every text run in the exported SVG at ``path`` and returns the
+    strokes, in its user units (see module docstring)::
 
         {"hatched": [[[x, y], ...], ...], "contour": [...],
-         "pen_width": <fraction of page width>, "color": "#rrggbb" | None,
-         "contour_color": ..., "page_mm": [w, h], "glyphs": <count>}
+         "viewbox": [x, y, w, h], "pen_width": <user units>,
+         "color": "#rrggbb" | None, "contour_color": ...,
+         "page_mm": [w, h], "glyphs": <count>}
     """
     params: RenderParams = render_params_from_json(settings)
-    data = _with_physical_size(read_svg_file(path), width_mm, height_mm)
+    data = _at_dpi(read_svg_file(path), dpi)
     validate_svg_bytes(data)
 
     fd, tmp = tempfile.mkstemp(suffix=".svg", prefix="fonthatch-affinity-")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        width, height = _page_size_px(tmp)
-        outlines = extract_all_outlines(tmp)
+        root = etree.parse(tmp, _parser()).getroot()
+        viewbox = _viewbox(root)
+        matrix, width, height = root_viewport_matrix(root)
+        outlines = extract_glyph_outlines(tmp)
     finally:
         os.unlink(tmp)
 
@@ -160,9 +162,10 @@ def hatch_export(
 
     px_per_mm = vpype.convert_length("1mm")
     return {
-        "hatched": _strokes(hatched_lc, width, height),
-        "contour": _strokes(contour_lc, width, height),
-        "pen_width": round(params.hatch.pen_width / width, _DECIMALS + 2),
+        "hatched": _strokes(hatched_lc, matrix),
+        "contour": _strokes(contour_lc, matrix),
+        "viewbox": viewbox,
+        "pen_width": round(params.hatch.pen_width / matrix.a, _DECIMALS + 2),
         "color": params.color,
         "contour_color": params.contour_color or params.color,
         "page_mm": [round(width / px_per_mm, 3), round(height / px_per_mm, 3)],
@@ -180,10 +183,9 @@ def hatch_request(query: dict, folder: Path | None = None) -> dict:
         raise BadRequest("settings must be a JSON object") from None
     if not isinstance(settings, dict):
         raise BadRequest("settings must be a JSON object")
-    width_mm = _size_mm(query.get("width_mm"), "width_mm")
-    height_mm = _size_mm(query.get("height_mm"), "height_mm")
+    dpi = _dpi(query.get("dpi"))
     try:
-        return hatch_export(path, settings, width_mm=width_mm, height_mm=height_mm)
+        return hatch_export(path, settings, dpi=dpi)
     finally:
         if path.name.startswith(EXPORT_PREFIX):
             path.unlink(missing_ok=True)

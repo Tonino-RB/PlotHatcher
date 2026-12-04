@@ -159,20 +159,17 @@ def _mixed_lines_svg(path):
     )
 
 
-def test_layer_mixing_lines_with_text_or_shapes_hatches_only_the_fillable_part(tmp_path):
-    """A layer holding stroke-only geometry alongside text (layer 1) or
-    alongside a filled shape (layer 2): the lines are left completely alone
-    — not hatched, not hidden, not moved — while the text/shape is replaced
-    by one hatched group, inside that same layer."""
+def test_only_text_is_hatched_and_every_shape_is_left_alone(tmp_path):
+    """A layer of lines + text, and a layer of lines + a filled shape: only
+    the text is replaced. Shapes — filled or not — are never hatched,
+    hidden or moved: a filled path is often a stroke exported as an outline
+    (an Affinity brush stroke), and hatching it drew its contour."""
     src = tmp_path / "mixed_lines.svg"
     _mixed_lines_svg(src)
 
     outlines = extract_all_outlines(str(src))
-    kinds = {}
-    for o in outlines:
-        kind = "shape" if isinstance(o.run, ShapeRun) else "text"
-        kinds.setdefault(o.run.layer_index, set()).add(kind)
-    assert kinds == {1: {"text"}, 2: {"shape"}}
+    assert outlines and not any(isinstance(o.run, ShapeRun) for o in outlines)
+    assert {o.run.layer_index for o in outlines} == {1}
 
     svg_text = process_svg_to_string(
         str(src), HatchParams(fill_type=FillType.LINES, spacing=3.0, pen_width=0.3)
@@ -186,52 +183,22 @@ def test_layer_mixing_lines_with_text_or_shapes_hatches_only_the_fillable_part(t
             if el.tag.endswith("}" + tag) and not (el.getparent().get("id") or "").startswith("fonthatch")
         ]
 
-    assert hidden("line") == [False, False]  # stroke-only, untouched
-    assert hidden("path") == [False]  # explicit fill:none, untouched
+    assert hidden("line") == [False, False]
+    assert hidden("path") == [False]
+    assert hidden("rect") == [False]  # filled, but not text: kept
     assert hidden("text") == []  # replaced
-    assert hidden("rect") == []  # replaced
 
     groups = _groups_by_id(svg_text)
-    assert list(_hatched(svg_text, layer_id=1)) and list(_hatched(svg_text, layer_id=2))
-    assert sum(1 for gid in groups if gid.startswith("fonthatch-hatched-")) == 2
-    # each hatch lives in its own source layer, next to the lines it kept
-    for layer_id in (1, 2):
-        host = next(el for el in root.iter() if el.get("id") == f"fonthatch-hatched-{layer_id}").getparent()
-        assert host.getparent() is root and any(el.tag.endswith("}line") or el.tag.endswith("}path") for el in host)
+    assert list(_hatched(svg_text, layer_id=1))
+    assert [gid for gid in groups if gid.startswith("fonthatch-")] == ["fonthatch-hatched-1"]
 
 
-def test_process_svg_replaces_filled_shape_but_leaves_stroke_only_one_visible():
+def test_process_svg_keeps_filled_and_stroke_only_shapes():
     svg_text = process_svg_to_string(
         str(FIXTURES / "shapes.svg"),
         HatchParams(fill_type=FillType.LINES, spacing=2.0, pen_width=0.3),
     )
-    (stroke_only_rect,) = _rects(svg_text)
-    assert stroke_only_rect.get("fill") == "none"
-    assert "display:none" not in stroke_only_rect.get("style", "")
-
-
-def test_process_svg_replaces_filled_circle_with_its_hatching():
-    svg_text = process_svg_to_string(
-        str(FIXTURES / "shapes.svg"),
-        HatchParams(fill_type=FillType.LINES, spacing=2.0, pen_width=0.3),
-    )
-    assert not _circles(svg_text)
-    assert list(_hatched(svg_text, layer_id=2))
-
-
-def test_text_and_shape_in_same_layer_share_one_hatched_group():
-    """Layer 2 of the fixture has both a <text> and a filled <circle> — they
-    must be hatched together into one "layer 2 hatched" group, not two
-    separate ones, matching the "one override per layer" model."""
-    outlines = extract_all_outlines(str(FIXTURES / "shapes.svg"))
-    layer_2_runs = {id(o.run) for o in outlines if o.run.layer_index == 2}
-    assert len(layer_2_runs) >= 2  # at least one text glyph run and the circle's ShapeRun
-
-    svg_text = process_svg_to_string(
-        str(FIXTURES / "shapes.svg"),
-        HatchParams(fill_type=FillType.LINES, spacing=2.0, pen_width=0.3),
-    )
-    groups = _groups_by_id(svg_text)
-    assert "fonthatch-hatched-2" in groups
-    # only one hatched group for layer 2 — no separate "shape" variant
-    assert sum(1 for gid in groups if gid.startswith("fonthatch-hatched-2")) == 1
+    assert sorted(r.get("fill") for r in _rects(svg_text)) == ["none", "red"]
+    assert [c.get("fill") for c in _circles(svg_text)] == ["blue"]
+    assert not any("display:none" in el.get("style", "") for el in _rects(svg_text) + _circles(svg_text))
+    assert list(_hatched(svg_text, layer_id=2))  # the text beside the circle is still hatched

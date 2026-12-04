@@ -51,25 +51,34 @@ def test_ping(server, folder):
     assert status == 200 and data["fonthatch"] is True and data["folder"] == str(folder)
 
 
-def test_hatch_returns_page_relative_strokes(server):
+def test_hatch_returns_strokes_in_user_units(server):
     status, data = _get(server, "/api/affinity/hatch", file="shapes.svg", settings=json.dumps({"fill_type": "lines"}))
     assert status == 200, data
     assert data["glyphs"] > 0 and data["hatched"]
     points = _all_points(data["hatched"])
     assert all(len(pt) == 2 for pt in points)
-    # Everything sits on the page (a little slack for contours hugging an edge).
-    assert all(-0.01 <= x <= 1.01 and -0.01 <= y <= 1.01 for x, y in points)
-    # The red square is at x 10..30 of 200: some strokes land there.
-    assert any(0.04 < x < 0.16 and 0.08 < y < 0.26 for x, y in points)
+    assert data["viewbox"] == [0, 0, 200, 120]
+    # In the SVG's own units: everything sits on its 200 x 120 page.
+    assert all(-2 <= x <= 202 and -2 <= y <= 122 for x, y in points)
+    # Only the text ("Hi" at x 80) is hatched; the red square at x 10..30 is
+    # a shape, which is never turned into strokes.
+    assert any(76 < x < 120 for x, y in points)
+    assert not any(8 < x < 32 and 8 < y < 32 for x, y in points)
     assert data["contour"] == []  # merged into "hatched" unless asked otherwise
 
 
-def test_physical_size_sets_the_scale(server):
-    # 0.3 mm pen on a page said to be 100 mm wide is 0.003 of its width.
-    _, data = _get(server, "/api/affinity/hatch", file="mixed.svg", width_mm="100", settings="{}")
-    assert data["page_mm"][0] == pytest.approx(100)
-    assert data["page_mm"][1] == pytest.approx(50)
-    assert data["pen_width"] == pytest.approx(0.003, rel=1e-3)
+def test_dpi_sets_the_scale(server):
+    # At 254 dpi, 10 user units make a millimetre: the 200 x 100 page is
+    # 20 x 10 mm, and a 0.3 mm pen is 3 units wide.
+    _, data = _get(server, "/api/affinity/hatch", file="mixed.svg", dpi="254", settings="{}")
+    assert data["page_mm"] == pytest.approx([20, 10])
+    assert data["pen_width"] == pytest.approx(3, rel=1e-3)
+    _, plain = _get(server, "/api/affinity/hatch", file="mixed.svg", settings="{}")
+    # The strokes stay where the text is, in the same units, whatever the dpi.
+    xs = [x for x, _ in _all_points(data["hatched"])]
+    plain_xs = [x for x, _ in _all_points(plain["hatched"])]
+    assert min(xs) == pytest.approx(min(plain_xs), abs=1.5)
+    assert max(xs) == pytest.approx(max(plain_xs), abs=1.5)
 
 
 def test_separate_contour_and_colours(server):
@@ -93,7 +102,7 @@ def test_only_files_in_the_export_folder(server, name):
 def test_bad_settings_are_refused(server):
     status, _ = _get(server, "/api/affinity/hatch", file="shapes.svg", settings="[1]")
     assert status == 400
-    status, _ = _get(server, "/api/affinity/hatch", file="shapes.svg", width_mm="-3")
+    status, _ = _get(server, "/api/affinity/hatch", file="shapes.svg", dpi="-3")
     assert status == 400
 
 

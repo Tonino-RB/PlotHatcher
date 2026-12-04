@@ -1426,7 +1426,7 @@ function buildInspector() {
     if (!layer) {
       note.textContent = 'The starting point for every layer you hatch. Only hatched layers are replaced in the export; every other layer stays exactly as it is in your file.';
     } else if (!hatched) {
-      note.textContent = 'Not hatched: exported exactly as it is in your file. Hatch it, or change any setting below, to replace its text and filled shapes with pen strokes.';
+      note.textContent = 'Not hatched: exported exactly as it is in your file. Hatch it, or change any setting below, to replace its text with pen strokes.';
     } else {
       note.textContent = own
         ? `Replaced in the export. ${plural(own, 'setting')} of its own; everything else follows the shared settings.`
@@ -1526,7 +1526,7 @@ function buildInspector() {
     h('div', { class: 'sec-body' },
       picker,
       switchField({ key: 'singleline_round_corners', label: 'Round the corners', hint: 'Smooths each stroke’s sharp turns.' }),
-      h('p', { class: 'field-hint' }, 'Only text is replaced. Filled shapes stay as they are in the file.')));
+      h('p', { class: 'field-hint' }, 'Only text is replaced. Shapes and strokes stay as they are in the file.')));
 
   // Advanced
   const more = h('details', { class: 'more' },

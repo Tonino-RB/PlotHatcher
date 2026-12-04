@@ -1,4 +1,4 @@
-// FontHatch for Affinity — turn the selected text and filled shapes into
+// FontHatch for Affinity — turn the selected text into
 // pen-plotter strokes (hatch fill or single-stroke font), drawn back into the
 // document as curves.
 //
@@ -9,8 +9,9 @@
 // How it works: the selection is exported as an SVG into ~/Desktop/FontHatch
 // (the only place Affinity scripts may write), FontHatch hatches it with the
 // same engine as its CLI and answers the strokes as coordinates relative to
-// that export, and this script lays them over the selection as two curves
-// (fill, and contour when it's on a pen of its own).
+// that export's own units (Affinity's spread units, shifted to start at the
+// selection's base box), and this script draws them back there as one curve
+// per pen (fill, and contour when it's on a pen of its own).
 'use strict';
 
 const FONTHATCH_URL = 'http://localhost:8765/api/affinity';
@@ -23,11 +24,13 @@ const FONT_LABELS = ['Futura light', 'Futura medium', 'Roman simplex', 'Roman du
 const { Document, FileExportOptions, FileExportArea } = require('/document.js');
 const { Application } = require('/application.js');
 const { HttpRequest, RequestMethod } = require('/network.js');
+const { Environment } = require('/environment.js');
 const { Dialog, DialogResult } = require('/dialog.js');
 const { CurveBuilder, PolyCurve } = require('/geometry.js');
 const { PolyCurveNodeDefinition } = require('/nodes.js');
 const { AddChildNodesCommandBuilder, NodeChildType } = require('/commands.js');
 const { RGBA8 } = require('/colours.js');
+const { FillDescriptor, BlendMode } = require('/fills.js');
 const { LineStyleDescriptor } = require('/linestyle.js');
 
 class Stop extends Error {}
@@ -38,6 +41,19 @@ function tell(message) {
 }
 
 // --- talking to FontHatch ------------------------------------------------------
+
+function checkPermissions() {
+  const allowed = Environment.permissions;
+  const missing = [];
+  if (!allowed.fileSystem) missing.push('access files on your Desktop (to export the selection)');
+  if (!allowed.network) missing.push('access networks (to reach FontHatch on this Mac)');
+  if (missing.length) {
+    throw new Stop(
+      'FontHatch needs Affinity scripts to be allowed to:\n\n• ' + missing.join('\n• ') +
+        '\n\nTurn these on in Affinity’s Settings (Model Context Protocol / Scripting), then run FontHatch again.'
+    );
+  }
+}
 
 function get(path, params) {
   const query = Object.keys(params || {})
@@ -71,22 +87,16 @@ function get(path, params) {
 function selectedNodes(doc) {
   const nodes = doc.selection.nodes;
   const list = typeof nodes.toArray === 'function' ? nodes.toArray() : Array.from(nodes);
-  if (!list.length) throw new Stop('Select the text or shapes to turn into plotter strokes first.');
+  if (!list.length) throw new Stop('Select the text to turn into plotter strokes first.');
   return list;
 }
 
 function boxOf(node) {
-  // The box Affinity exports for a selection is its visible box; fall back
-  // to the geometric one where that isn't available.
-  for (const get of [() => node.spreadVisibleBox, () => node.getSpreadBaseBox(), () => node.spreadBaseBox]) {
-    try {
-      const box = get();
-      if (box && box.width >= 0) return box;
-    } catch (e) {
-      /* try the next one */
-    }
-  }
-  throw new Stop("Couldn't measure the selection.");
+  // A selection's SVG export is shifted so its *base* box (not the visible
+  // one, which is wider for text) starts at the viewBox origin.
+  const box = node.getSpreadBaseBox();
+  if (!box) throw new Stop("Couldn't measure the selection.");
+  return box;
 }
 
 function selectionBox(nodes) {
@@ -102,11 +112,20 @@ function selectionBox(nodes) {
   return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
 }
 
+function svgPreset() {
+  // Preset names are localised ("SVG (pour exportation)" in French), so
+  // they're found rather than spelled out. Affinity lists the general
+  // export preset first; "flatten" would turn text into curves.
+  const names = FileExportOptions.allPresetNames.filter((n) => /svg/i.test(n));
+  if (!names.length) throw new Stop("Affinity has no SVG export preset, so the selection can't be exported.");
+  return names.find((n) => /export/i.test(n)) || names[0];
+}
+
 function exportSelection(doc) {
   const name = 'affinity-' + Date.now() + '.svg';
   const folder = get('/ping').folder; // FontHatch makes sure the folder exists
   const path = folder + '/' + name;
-  const options = FileExportOptions.createWithPresetName('SVG (for export)');
+  const options = FileExportOptions.createWithPresetName(svgPreset());
   const records = doc.export(path, options, FileExportArea.createForSelection(doc.selection));
   for (const record of records.all || []) {
     if (!record.isSuccess) {
@@ -181,15 +200,15 @@ function askSettings() {
 
 // --- drawing the strokes back --------------------------------------------------
 
-function colourOf(hex) {
-  if (!hex) return RGBA8(0, 0, 0);
-  const n = parseInt(hex.slice(1), 16);
-  return RGBA8((n >> 16) & 255, (n >> 8) & 255, n & 255);
+function penFill(hex) {
+  const n = hex ? parseInt(hex.slice(1), 16) : 0;
+  const colour = RGBA8((n >> 16) & 255, (n >> 8) & 255, n & 255);
+  return FillDescriptor.createSolid(colour, BlendMode.Normal);
 }
 
-function polyCurve(strokes, box) {
+function polyCurve(strokes, box, viewbox) {
   const poly = PolyCurve.create();
-  const at = (p) => [box.x + p[0] * box.width, box.y + p[1] * box.height];
+  const at = (p) => [box.x + p[0] - viewbox[0], box.y + p[1] - viewbox[1]];
   for (const stroke of strokes) {
     const last = stroke[stroke.length - 1];
     const closed = stroke.length > 2 && last[0] === stroke[0][0] && last[1] === stroke[0][1];
@@ -207,20 +226,19 @@ function polyCurve(strokes, box) {
 }
 
 function hideOriginals(doc) {
-  for (const attempt of [() => doc.hideSelection(doc.selection), () => doc.hideSelection()]) {
-    try {
-      attempt();
-      return true;
-    } catch (e) {
-      /* try the next form */
-    }
+  try {
+    doc.hideSelection(doc.selection);
+    return true;
+  } catch (e) {
+    console.warn('FontHatch: could not hide the originals: ' + e);
+    return false;
   }
-  return false;
 }
 
 // --- main ------------------------------------------------------------------------
 
 function main() {
+  checkPermissions();
   const doc = Document.current;
   if (!doc) throw new Stop('Open a document and select some text first.');
   const nodes = selectedNodes(doc);
@@ -229,22 +247,20 @@ function main() {
   const settings = askSettings();
   if (!settings) return;
 
-  const dpi = doc.dpi || 72;
-  const widthMm = (box.width / dpi) * 25.4;
   const file = exportSelection(doc);
   const answer = get('/hatch', {
     file: file,
     settings: JSON.stringify(settings.fonthatch),
-    width_mm: widthMm.toFixed(4),
+    dpi: String(doc.dpi),
   });
 
   if (!answer.hatched.length && !answer.contour.length) {
-    throw new Stop('FontHatch found no text or filled shapes in the selection.');
+    throw new Stop('FontHatch found no text in the selection.');
   }
 
   const hidden = settings.hide ? hideOriginals(doc) : false;
 
-  const weight = answer.pen_width * box.width;
+  const weight = answer.pen_width; // already in spread units
   const builder = AddChildNodesCommandBuilder.create();
   const pens = [
     [answer.hatched, answer.color],
@@ -254,9 +270,9 @@ function main() {
   for (const [strokes, hex] of pens) {
     if (!strokes.length) continue;
     const definition = PolyCurveNodeDefinition.create(
-      polyCurve(strokes, box),
-      null, // no fill: a pen only draws lines
-      colourOf(hex),
+      polyCurve(strokes, box, answer.viewbox),
+      FillDescriptor.createNone(), // a pen only draws lines
+      penFill(hex),
       LineStyleDescriptor.createDefault(weight),
       null
     );
@@ -266,7 +282,7 @@ function main() {
   doc.executeCommand(builder.createCommand(true, NodeChildType.Main));
 
   console.log(
-    'FontHatch: ' + count + ' strokes from ' + answer.glyphs + ' glyphs/shapes, page ' +
+    'FontHatch: ' + count + ' strokes from ' + answer.glyphs + ' glyphs, page ' +
       answer.page_mm[0].toFixed(1) + ' × ' + answer.page_mm[1].toFixed(1) + ' mm' +
       (settings.hide && !hidden ? ' (originals could not be hidden: hide them yourself)' : '')
   );

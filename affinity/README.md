@@ -1,7 +1,7 @@
 # FontHatch for Affinity
 
 `FontHatch.js` is an Affinity script (Affinity by Canva 3.2 or later) that
-turns the selected text and filled shapes into pen-plotter strokes without
+turns the selected text into pen-plotter strokes without
 leaving Affinity: hatch fill or a single-stroke font, drawn back into the
 document as curves, ready to export for the plotter.
 
@@ -37,7 +37,7 @@ FontHatch deletes the temporary export once it has read it.
 
 1. Start FontHatch: open **FontHatch.app**, or run `fonthatch-web --no-browser`.
    Either one listens on port 8765. The app takes that port when it's free.
-2. In Affinity, select the text and/or filled shapes, then click **FontHatch**
+2. In Affinity, select the text, then click **FontHatch**
    in the Scripts panel.
 3. Pick the mode, fill, pen width, spacing, angle and colours. Sizes are in
    millimetres, as on the CLI.
@@ -47,15 +47,17 @@ so what you see is roughly what the pen draws.
 
 ## Limits
 
-- **Beta APIs.** Affinity's scripting is in beta. The script was written from
-  the SDK reference and community examples, and checked against a simulated
-  Affinity, not yet inside Affinity itself. If a step fails, the Log Console
-  (**Window › Scripting**) shows the error.
-- **Placement.** The strokes are fitted to the selection's bounding box,
-  assuming Affinity's SVG export covers exactly that box. If they land
-  slightly off, that assumption is the first thing to check.
-- **Scale.** Physical size comes from the document's DPI. The Log Console
-  line after each run gives the size FontHatch used, in millimetres. Compare
-  it with the selection's size in the Transform panel.
-- **Originals.** If the originals can't be hidden automatically, you get a
-  message and should hide them yourself before exporting for the plotter.
+- **Beta APIs.** Affinity's scripting is in beta. The script was tested in
+  Affinity 3.3 (French interface, 300 dpi document). If a step fails, the Log
+  Console (**Window › Scripting**) shows the error.
+- **Permissions.** The script checks both permissions before it starts and
+  says which one is missing.
+- **Placement.** Affinity's SVG export of a selection starts at the
+  selection's base box. The strokes come back in the export's own units and
+  are drawn from that same corner, so they land where the text was.
+- **Scale.** The document's DPI tells FontHatch how big the text really is,
+  so spacing and pen width come out in true millimetres. The Log Console line
+  after each run gives the size FontHatch used.
+- **Text only.** Filled shapes in the selection are left alone.
+- **Undo.** Each run adds one or two curves and hides the text. Undo puts it
+  back.

@@ -1,4 +1,4 @@
-"""Compose the final output SVG by replacing the text and filled shapes of
+"""Compose the final output SVG by replacing the text of
 chosen layers, in place, on an otherwise untouched copy of the original
 document tree.
 
@@ -8,12 +8,10 @@ never runs the source SVG through vpype's own reader/writer. Every element
 the original author wrote — gradients, clip-paths, nested groups,
 per-element styling, the document's own layer structure and labels — is
 carried through unchanged, except in the layers chosen for hatching
-(``layers``; all layers with text or a fillable shape when not given):
+(``layers``; all layers with text when not given):
 
-1. Their ``<text>`` elements, and the closed, filled non-text shapes hatched
-   here (``<rect>``/``<circle>``/``<ellipse>``/``<polygon>``/``<polyline>``/
-   ``<path>`` — see ``shapes.py``), are removed. Everything else in those
-   layers — stroke-only lines, images, open paths — stays where it was.
+1. Their ``<text>`` elements are removed. Everything else in those layers —
+   shapes, strokes, filled paths, images — stays exactly where it was.
 2. The hatch geometry goes into that same layer, as a ``<g>`` appended to
    it, so the layer keeps its name, position and id: it is *replaced*, not
    duplicated. With ``contour_separate_layer`` the outlines go on a new
@@ -46,8 +44,7 @@ from lxml import etree
 
 from .layers import add_text_hatched_layers
 from .outlines import GlyphOutline
-from .render import RenderMode, RenderParams
-from .shapes import filled_shape_elements
+from .render import RenderParams
 from .svg_output import set_display_none
 from .svg_text import (
     _INKSCAPE_LABEL,
@@ -80,21 +77,15 @@ def replaced_originals(
     layers: set[int] | None = None,
 ) -> list[etree._Element]:
     """Every original element the hatching replaces, on ``layers`` (all
-    layers when ``None``): each ``<text>``, plus the filled shapes on layers
-    rendered in HATCH mode. SINGLELINE mode only substitutes text glyphs and
-    draws nothing for a shape, so a shape on such a layer stays — removing
-    it would drop it from the output with nothing drawn in its place."""
-    overrides = layer_render_params or {}
+    layers when ``None``): each ``<text>``, and nothing else — non-text
+    elements are never replaced (see ``pipeline.extract_all_outlines``).
+    ``render_params``/``layer_render_params`` are accepted for the callers'
+    sake but no longer change the result."""
     chosen = (lambda lid: True) if layers is None else (lambda lid: lid in layers)
     found: list[etree._Element] = []
     for child, lid in zip(root, toplevel_layer_ids(root)):
         if chosen(lid):
             found.extend(el for el in child.iter() if _local_name(el.tag) == "text")
-    found.extend(
-        filled_shape_elements(
-            root, include_layer=lambda lid: chosen(lid) and overrides.get(lid, render_params).mode == RenderMode.HATCH
-        )
-    )
     return found
 
 
