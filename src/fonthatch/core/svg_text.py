@@ -51,6 +51,7 @@ _LENGTH_RE = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z%]
 _LIST_RE = re.compile(r"[\s,]+")
 _LID_RE = re.compile(r"\d+")
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_SVG_NS = "http://www.w3.org/2000/svg"
 _INKSCAPE_LABEL = "{http://www.inkscape.org/namespaces/inkscape}label"
 
 _INHERITED_PROPS = (
@@ -516,6 +517,9 @@ class _Context:
     width: float | None
     height: float | None
     segments: list
+    running_letter: float | None = None
+    """Affinity mode only (see ``_affinity_spacing``): the letter-spacing
+    in force at this point of the text."""
 
 
 def _collect_segments(el, parent: dict, transform: se.Matrix, preserve: bool, chain: tuple, shift: tuple, ctx: _Context) -> None:
@@ -539,6 +543,8 @@ def _collect_segments(el, parent: dict, transform: se.Matrix, preserve: bool, ch
     if any(v is not None for v in lists.values()):
         chain = chain + (_Positions(**lists),)
     shift = shift + _baseline_shift(own.get("baseline-shift"), resolved, font_size)
+    if ctx.running_letter is not None and _local_name(el.tag) != "text" and "letter-spacing" in own:
+        ctx.running_letter += _spacing_px(own["letter-spacing"], font_size)
 
     def add(text: str) -> None:
         ctx.segments.append(
@@ -547,7 +553,7 @@ def _collect_segments(el, parent: dict, transform: se.Matrix, preserve: bool, ch
                 preserve=node_preserve,
                 props=resolved,
                 font_size=font_size,
-                letter_spacing=resolved.get("_letter", 0.0),
+                letter_spacing=resolved.get("_letter", 0.0) if ctx.running_letter is None else ctx.running_letter,
                 word_spacing=resolved.get("_word", 0.0),
                 transform=node_transform,
                 chain=chain,
@@ -704,7 +710,90 @@ def _inherit(el, parent: dict) -> dict:
         resolved["_letter"] = _spacing_px(own["letter-spacing"], font_size)
     if "word-spacing" in own:
         resolved["_word"] = _spacing_px(own["word-spacing"], font_size)
+    space = el.get(_XML_SPACE)
+    if space is not None:  # inherited, like CSS white-space (Affinity sets it on <svg>)
+        resolved["_preserve"] = space == "preserve"
     return resolved
+
+
+_AFFINITY_NAMESPACES = ("https://www.affinity.studio/", "http://www.serif.com/")
+
+
+def is_affinity(root) -> bool:
+    """Whether ``root`` was written by Affinity (it declares its namespace)."""
+    return any(ns in _AFFINITY_NAMESPACES for ns in (root.nsmap or {}).values())
+
+
+def _affinity_spacing(text_el, parent: dict) -> bool:
+    """Whether ``text_el``'s ``<tspan>`` letter-spacings are Affinity's
+    *running* values.
+
+    Affinity writes letter-spacing like PDF character spacing: each
+    ``<tspan>`` *changes* the spacing in force, and the change carries on
+    past it. Kerning "To" by -111/1000 em at 50px comes out as
+    ``<tspan style="letter-spacing:-5.54px">T</tspan><tspan
+    style="letter-spacing:5.54px">o</tspan>ninosaurus``: -5.54 after the
+    T, then back to 0. Read as CSS (each value on its own, as browsers do),
+    the "o" gets 5.54px after it and the word opens a gap Affinity doesn't
+    draw. A text the Text studio rewrote (it marks the ``<text>`` itself
+    ``xml:space="preserve"``) holds plain CSS values and is read as CSS."""
+    return bool(parent.get("_affinity")) and text_el.get(_XML_SPACE) is None
+
+
+def resolve_affinity_letter_spacing(root) -> None:
+    """Rewrites, in place, every Affinity running letter-spacing in
+    ``root`` (see ``_affinity_spacing``) as the plain CSS value it stands
+    for, so a browser draws the text as Affinity does. Only for showing
+    the file: an export keeps the file's own markup."""
+    if not is_affinity(root):
+        return
+    inherited = _inherit(root, {**_DEFAULT_PROPS, "_font_size": DEFAULT_FONT_SIZE, "_affinity": True})
+
+    def walk(el, parent: dict) -> None:
+        if _local_name(el.tag) == "text":
+            if _affinity_spacing(el, parent):
+                resolved = _inherit(el, parent)
+                _rewrite_spacing(el, resolved, [resolved.get("_letter", 0.0)], resolved.get("_letter", 0.0))
+            return
+        resolved = _inherit(el, parent)
+        for child in el:
+            if isinstance(child.tag, str):
+                walk(child, resolved)
+
+    for child in root:
+        if isinstance(child.tag, str):
+            walk(child, inherited)
+
+
+def _set_letter_spacing(el, value: float) -> None:
+    kept = [d for d in (el.get("style") or "").split(";") if d.strip() and d.split(":", 1)[0].strip().lower() != "letter-spacing"]
+    kept.append(f"letter-spacing:{value:.6g}px")
+    el.set("style", ";".join(kept))
+    if "letter-spacing" in el.attrib:
+        del el.attrib["letter-spacing"]
+
+
+def _rewrite_spacing(el, resolved: dict, running: list, base: float) -> None:
+    """``running[0]`` is the spacing in force; ``base`` what ``el``'s own
+    text gets under CSS (its inherited value)."""
+    for child in list(el):
+        if not isinstance(child.tag, str) or _local_name(child.tag) not in ("tspan", "a"):
+            continue
+        own = _own_props(child)
+        child_resolved = _inherit(child, resolved)
+        if "letter-spacing" in own:
+            running[0] += _spacing_px(own["letter-spacing"], child_resolved["_font_size"])
+        if "letter-spacing" in own or abs(running[0] - base) > 1e-9:
+            _set_letter_spacing(child, running[0])
+        _rewrite_spacing(child, child_resolved, running, running[0])
+        if child.tail and abs(running[0] - base) > 1e-9:
+            # Text after the tspan continues at the running value, which
+            # CSS would reset to the parent's: wrap it to keep it.
+            wrapper = etree.Element(f"{{{_SVG_NS}}}tspan")
+            wrapper.text = child.tail
+            child.tail = None
+            _set_letter_spacing(wrapper, running[0])
+            child.addnext(wrapper)
 
 
 def _walk(
@@ -712,7 +801,9 @@ def _walk(
 ) -> None:
     if _local_name(el.tag) == "text":
         ctx = _Context(block_index=len(blocks) + 1, layer_index=layer_index, width=size[0], height=size[1], segments=[])
-        _collect_segments(el, parent, transform, False, (), (), ctx)
+        if _affinity_spacing(el, parent):
+            ctx.running_letter = _inherit(el, parent).get("_letter", 0.0)
+        _collect_segments(el, parent, transform, parent.get("_preserve", False), (), (), ctx)
         runs = _runs_of(ctx.segments, ctx)
         # 1-based, and only counting blocks actually kept (a <text> with no
         # real text is discarded, not numbered).
@@ -733,7 +824,7 @@ def _blocks_from_root(root, elements: list | None = None) -> list[TextBlock]:
     layer_ids = _toplevel_layer_ids(root)
     blocks: list[TextBlock] = []
     size = _viewbox_size(root)
-    inherited = _inherit(root, {**_DEFAULT_PROPS, "_font_size": DEFAULT_FONT_SIZE})
+    inherited = _inherit(root, {**_DEFAULT_PROPS, "_font_size": DEFAULT_FONT_SIZE, "_affinity": is_affinity(root)})
     for i, child in enumerate(root):
         _walk(child, viewport_matrix, blocks, layer_ids[i], elements, size, inherited)
     return blocks

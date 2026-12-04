@@ -49,7 +49,13 @@ from ..core.pipeline import extract_all_outlines
 from ..core.render import RenderMode, RenderParams, normalize_color
 from ..core.shapes import ShapeRun
 from ..core.svg_output import render_svg, set_display_none
-from ..core.svg_text import _length_px, root_viewport_matrix, toplevel_layer_ids, toplevel_layer_labels
+from ..core.svg_text import (
+    _length_px,
+    resolve_affinity_letter_spacing,
+    root_viewport_matrix,
+    toplevel_layer_ids,
+    toplevel_layer_labels,
+)
 from ..core.text_edit import (
     EditError,
     _layer_matrix,
@@ -677,6 +683,10 @@ class DocumentSession:
             layers=edited,
         )
         if preview:
+            # Affinity's letter-spacing means something else than the
+            # browser reads (see svg_text._affinity_spacing): show the text
+            # as the file's author saw it, as the hatching places it.
+            resolve_affinity_letter_spacing(root)
             for el in root.iter():
                 match = _GENERATED_ID_RE.match(el.get("id") or "") if isinstance(el.tag, str) else None
                 if match:

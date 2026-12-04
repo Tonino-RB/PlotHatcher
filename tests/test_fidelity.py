@@ -201,3 +201,50 @@ def test_text_studio_keeps_a_kerned_line_as_one_line():
     assert ["".join(s["text"] for s in p) for p in block["paragraphs"]] == ["ABC def", "next"]
     assert block["line_height"] == pytest.approx(40 / 30, abs=1e-3)
     assert block["exact"] is False  # editing re-lays it out: the studio warns
+
+
+_AFFINITY = (
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:affinity="https://www.affinity.studio/" '
+    'width="800" height="400" viewBox="0 0 800 400" xml:space="preserve">{}</svg>'
+)
+_KERNED = (
+    '<text x="45" y="66" style="font-family:Arial;font-size:50px;">'
+    '<tspan style="letter-spacing:-5.54px">T</tspan><tspan style="letter-spacing:5.54px">o</tspan>ninosaurus</text>'
+)
+
+
+def test_affinity_letter_spacing_is_a_running_value():
+    """Affinity writes a kerned pair as -k on the first letter and +k on the
+    next, meaning "back to 0" — not 5.54px after the "o" (a gap Affinity
+    doesn't draw)."""
+    block = _blocks_from_root(etree.fromstring(_AFFINITY.format(_KERNED).encode()))[0]
+    assert [(r.text, r.letter_spacing) for r in block.runs] == [("T", -5.54), ("o", 0.0), ("ninosaurus", 0.0)]
+
+
+def test_the_same_markup_outside_affinity_is_read_as_css():
+    block = _blocks(_KERNED)[0]
+    assert [(r.text, r.letter_spacing) for r in block.runs] == [("T", -5.54), ("o", 5.54), ("ninosaurus", 0.0)]
+
+
+def test_a_text_rewritten_by_the_text_studio_is_read_as_css():
+    edited = _KERNED.replace("<text ", '<text xml:space="preserve" ')
+    block = _blocks_from_root(etree.fromstring(_AFFINITY.format(edited).encode()))[0]
+    assert block.runs[1].letter_spacing == 5.54
+
+
+def test_affinity_preview_spells_out_the_running_values():
+    from fonthatch.core.svg_text import resolve_affinity_letter_spacing
+
+    root = etree.fromstring(_AFFINITY.format(_KERNED.replace("</tspan>ninosaurus", "</tspan>")
+                                                .replace('5.54px">o', '2px">o') + "").encode())
+    resolve_affinity_letter_spacing(root)
+    spans = [el for el in root.iter() if isinstance(el.tag, str) and el.tag.endswith("}tspan")]
+    assert [(el.text, el.get("style")) for el in spans] == [
+        ("T", "letter-spacing:-5.54px"),
+        ("o", "letter-spacing:-3.54px"),
+    ]
+    # Text after the last tspan keeps the running value, so it gets one of its own.
+    root = etree.fromstring(_AFFINITY.format(_KERNED.replace('5.54px">o', '2px">o')).encode())
+    resolve_affinity_letter_spacing(root)
+    spans = [el for el in root.iter() if isinstance(el.tag, str) and el.tag.endswith("}tspan")]
+    assert (spans[-1].text, spans[-1].get("style")) == ("ninosaurus", "letter-spacing:-3.54px")
