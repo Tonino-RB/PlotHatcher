@@ -49,9 +49,9 @@ can learn, so they need native dialogs (`dialogs`); ``/api/meta``'s
 - ``POST /api/documents/<id>/link`` — for a document that was uploaded:
   an Open dialog to find that same file on disk, so a project can link it.
 - ``GET  /api/affinity/ping`` and ``GET /api/affinity/hatch?file=<name>&settings=<json>
-  [&width_mm=&height_mm=]`` — for the Affinity script (see `affinity`): hatches an
-  SVG it exported into ``~/Desktop/FontHatch`` and answers the pen strokes as
-  page-relative coordinates. GET only, since Affinity scripts can't send a body.
+  [&dpi=][&chars=][&desktop=]`` — for the Affinity script (see `affinity`): hatches
+  an SVG it exported into ``<Desktop>/FontHatch`` and answers the pen strokes in
+  the export's own units. GET only, since Affinity scripts can't send a body.
 - ``POST /api/documents/<id>/project`` — body: ``{"project": {...settings},
   "path": <project path, or absent to ask with a Save dialog>}``. Writes
   the project file, with the document's text edits; answers ``{"path",
@@ -244,10 +244,10 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 raise _HttpError(HTTPStatus.FORBIDDEN, "The Affinity script only works on the computer running FontHatch.")
             if route == ["affinity", "ping"]:
                 # Made here because the script can't be sure it may create folders.
-                folder = affinity.ensure_export_folder(self.affinity_folder)
+                folder = affinity.ensure_export_folder(self._affinity_folder(query))
                 return self._json({"fonthatch": True, "folder": str(folder)})
             if route == ["affinity", "hatch"]:
-                return self._json(affinity.hatch_request(query, self.affinity_folder))
+                return self._json(affinity.hatch_request(query, self._affinity_folder(query)))
 
         if method == "POST" and route == ["documents"]:
             session = self.store.open(query.get("name"), self._body(MAX_SVG_BYTES))
@@ -328,6 +328,11 @@ class FontHatchHandler(BaseHTTPRequestHandler):
                 )
 
         raise _HttpError(HTTPStatus.NOT_FOUND, "Not found.")
+
+    def _affinity_folder(self, query: dict) -> Path:
+        if self.affinity_folder is not None:
+            return self.affinity_folder
+        return affinity.export_folder(query.get("desktop"))
 
     # --- projects -------------------------------------------------------------
 

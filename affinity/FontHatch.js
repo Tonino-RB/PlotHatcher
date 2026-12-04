@@ -32,6 +32,8 @@ const { AddChildNodesCommandBuilder, NodeChildType } = require('/commands.js');
 const { RGBA8 } = require('/colours.js');
 const { FillDescriptor, BlendMode } = require('/fills.js');
 const { LineStyleDescriptor } = require('/linestyle.js');
+const { Selection } = require('/selections.js');
+const { StoryDelta } = require('/storydelta.js');
 
 class Stop extends Error {}
 
@@ -91,6 +93,30 @@ function selectedNodes(doc) {
   return list;
 }
 
+// Characters selected inside one text box with the Text tool, as story
+// ranges ([{begin, end}]), or null when whole objects are selected.
+function selectedCharacters(doc, nodes) {
+  if (nodes.length !== 1) return null;
+  const ranges = [];
+  for (const item of doc.selection.items) {
+    for (const sub of item.subSelections) {
+      if (Object.prototype.toString.call(sub) !== '[object TextSelection]' || sub.isEmpty) continue;
+      for (const r of sub.ranges) {
+        const begin = Math.min(r.begin, r.end), end = Math.max(r.begin, r.end);
+        if (end > begin) ranges.push({ begin, end });
+      }
+    }
+  }
+  return ranges.length ? ranges : null;
+}
+
+// Story ranges -> FontHatch's "chars": the same ranges counted in non-space
+// characters, which is how it matches them to the exported glyphs.
+function inkRanges(text, ranges) {
+  const inkBefore = (i) => text.slice(0, i).replace(/\s/g, '').length;
+  return ranges.map((r) => inkBefore(r.begin) + '-' + inkBefore(r.end)).join(',');
+}
+
 function boxOf(node) {
   // A selection's SVG export is shifted so its *base* box (not the visible
   // one, which is wider for text) starts at the viewBox origin.
@@ -123,8 +149,10 @@ function svgPreset() {
 
 function exportSelection(doc) {
   const name = 'affinity-' + Date.now() + '.svg';
-  const folder = get('/ping').folder; // FontHatch makes sure the folder exists
-  const path = folder + '/' + name;
+  // FontHatch makes sure <Desktop>/FontHatch exists. Affinity's idea of the
+  // Desktop is sent along: on Windows it is often inside OneDrive.
+  const folder = get('/ping', { desktop: Application.userDesktopPath }).folder;
+  const path = folder + (folder.indexOf('\\') >= 0 ? '\\' : '/') + name;
   const options = FileExportOptions.createWithPresetName(svgPreset());
   const records = doc.export(path, options, FileExportArea.createForSelection(doc.selection));
   for (const record of records.all || []) {
@@ -140,14 +168,20 @@ function exportSelection(doc) {
 
 // --- settings ------------------------------------------------------------------
 
-function askSettings() {
+function askSettings(hasCharacters) {
   const dialog = Dialog.create('FontHatch');
   const column = dialog.addColumn();
+
+  let scope = null;
+  if (hasCharacters) {
+    scope = column.addGroup('Apply to').addComboBox('Apply to', ['Selected characters only', 'Whole text box'], 0);
+  }
 
   const what = column.addGroup('Strokes');
   const mode = what.addComboBox('Mode', ['Hatch fill', 'Single-line font'], 0);
   const fill = what.addComboBox('Fill', FILL_LABELS, 0);
   const font = what.addComboBox('Single-line font', FONT_LABELS, 0);
+  const round = what.addCheckBox('Round single-line corners', false);
 
   const sizes = column.addGroup('Sizes (mm)');
   const pen = sizes.addTextBox('Pen width', '0.3');
@@ -183,10 +217,12 @@ function askSettings() {
 
   return {
     hide: !!hide.value,
+    onlyCharacters: !!scope && scope.selectedIndex === 0,
     fonthatch: {
       mode: mode.selectedIndex === 1 ? 'singleline' : 'hatch',
       fill_type: FILLS[fill.selectedIndex] || 'spiraling',
       singleline_font: FONTS[font.selectedIndex] || 'futural',
+      singleline_round_corners: !!round.value,
       pen_width: number(pen, 'Pen width'),
       spacing: number(spacing, 'Spacing'),
       angle: number(angle, 'Angle'),
@@ -225,9 +261,17 @@ function polyCurve(strokes, box, viewbox) {
   return poly;
 }
 
-function hideOriginals(doc) {
+// Hides what was turned into strokes: the whole objects, or, for characters
+// picked with the Text tool, just those characters (no fill, no stroke), so
+// the rest of the text box stays as it was.
+function hideOriginals(doc, nodes, onlyCharacters) {
   try {
-    doc.hideSelection(doc.selection);
+    if (onlyCharacters) {
+      const none = FillDescriptor.createNone();
+      doc.formatText(StoryDelta.createComposite([StoryDelta.createBrushFill(none), StoryDelta.createPenFill(none)]));
+    } else {
+      doc.hideSelection(Selection.create(doc, nodes));
+    }
     return true;
   } catch (e) {
     console.warn('FontHatch: could not hide the originals: ' + e);
@@ -243,22 +287,28 @@ function main() {
   if (!doc) throw new Stop('Open a document and select some text first.');
   const nodes = selectedNodes(doc);
   const box = selectionBox(nodes);
+  const characters = selectedCharacters(doc, nodes);
 
-  const settings = askSettings();
+  const settings = askSettings(!!characters);
   if (!settings) return;
 
+  // Either way Affinity exports the whole text box; FontHatch keeps only
+  // the selected characters' strokes when asked to.
   const file = exportSelection(doc);
-  const answer = get('/hatch', {
+  const query = {
     file: file,
     settings: JSON.stringify(settings.fonthatch),
     dpi: String(doc.dpi),
-  });
+    desktop: Application.userDesktopPath,
+  };
+  if (settings.onlyCharacters) query.chars = inkRanges(String(nodes[0].text), characters);
+  const answer = get('/hatch', query);
 
   if (!answer.hatched.length && !answer.contour.length) {
     throw new Stop('FontHatch found no text in the selection.');
   }
 
-  const hidden = settings.hide ? hideOriginals(doc) : false;
+  const hidden = settings.hide ? hideOriginals(doc, nodes, settings.onlyCharacters) : false;
 
   const weight = answer.pen_width; // already in spread units
   const builder = AddChildNodesCommandBuilder.create();

@@ -131,3 +131,62 @@ def test_script_exports_are_deleted_once_read(server, folder):
     assert status == 200
     assert not (folder / "affinity-123.svg").exists()
     assert (folder / "mixed.svg").exists()  # not the script's: kept
+
+
+def _xs(strokes):
+    return [x for x, _ in _all_points(strokes)]
+
+
+def test_only_the_selected_characters(server):
+    # mixed.svg's text is "Hi O" at x=50: non-space characters H=0, i=1, O=2.
+    _, whole = _get(server, "/api/affinity/hatch", file="mixed.svg")
+    _, first = _get(server, "/api/affinity/hatch", file="mixed.svg", chars="0-1")
+    _, last = _get(server, "/api/affinity/hatch", file="mixed.svg", chars="2-3")
+    _, both = _get(server, "/api/affinity/hatch", file="mixed.svg", chars="0-1,2-3")
+    assert whole["glyphs"] == 3 and first["glyphs"] == 1 and last["glyphs"] == 1 and both["glyphs"] == 2
+    assert max(_xs(first["hatched"])) < min(_xs(last["hatched"]))
+    assert min(_xs(first["hatched"])) == pytest.approx(min(_xs(whole["hatched"])), abs=0.5)
+    assert max(_xs(last["hatched"])) == pytest.approx(max(_xs(whole["hatched"])), abs=0.5)
+
+
+def test_selected_characters_span_text_elements(server, folder):
+    # Affinity writes each line or style run as its own <text>; the count runs on across them.
+    (folder / "runs.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">'
+        '<text x="10" y="40" font-family="Arial" font-size="24">ab c</text>'
+        '<text x="10" y="80" font-family="Arial" font-size="24">de</text></svg>'
+    )
+    _, data = _get(server, "/api/affinity/hatch", file="runs.svg", chars="2-4")  # c, d
+    assert data["glyphs"] == 2
+    ys = [y for _, y in _all_points(data["hatched"])]
+    assert min(ys) < 45 and max(ys) > 60  # one glyph on each line
+
+
+@pytest.mark.parametrize("chars", ["x", "3", "5-2", "-1-2"])
+def test_bad_character_ranges_are_refused(server, chars):
+    status, _ = _get(server, "/api/affinity/hatch", file="mixed.svg", chars=chars)
+    assert status == 400
+
+
+def test_desktop_must_be_a_desktop_in_home(tmp_path, monkeypatch):
+    from fonthatch.web import affinity
+    from fonthatch.web.session import BadRequest
+
+    home = tmp_path / "home"
+    (home / "OneDrive" / "Desktop").mkdir(parents=True)
+    (home / "Documents").mkdir()
+    monkeypatch.setattr(affinity.Path, "home", classmethod(lambda cls: home))
+    assert affinity.export_folder() == home.resolve() / "Desktop" / "FontHatch"
+    redirected = str(home / "OneDrive" / "Desktop")
+    assert affinity.export_folder(redirected) == home.resolve() / "OneDrive" / "Desktop" / "FontHatch"
+    for bad in (str(home / "Documents"), str(tmp_path), "/etc", "Desktop", str(home / "Nope" / "Desktop")):
+        with pytest.raises(BadRequest):
+            affinity.export_folder(bad)
+
+
+def test_round_corners_change_single_line_strokes(server):
+    plain = {"mode": "singleline", "singleline_round_corners": False}
+    round_ = {"mode": "singleline", "singleline_round_corners": True}
+    _, a = _get(server, "/api/affinity/hatch", file="mixed.svg", settings=json.dumps(plain))
+    _, b = _get(server, "/api/affinity/hatch", file="mixed.svg", settings=json.dumps(round_))
+    assert len(_all_points(b["hatched"])) > len(_all_points(a["hatched"]))

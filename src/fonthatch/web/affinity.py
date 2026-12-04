@@ -15,6 +15,13 @@ origin back. Its viewBox is rounded to whole units, which is why this isn't
 done as fractions of the page: stretched over the unrounded box, they would
 drift by up to a unit.
 
+``chars`` limits the strokes to some of the characters, for a selection
+made inside a text box with the Text tool: Affinity's export of it is the
+whole box, so the glyphs outside the selection are dropped here. The ranges
+count *non-space* characters only, in reading order — the export splits
+lines into separate ``<text>`` elements and may drop the spaces at their
+ends, but every visible character is still there, in the same order.
+
 ``dpi`` says how many of those units make an inch, so millimetre settings
 (spacing, pen width) come out at their real size: Affinity writes
 ``width="100%"``, which says nothing about it.
@@ -50,8 +57,29 @@ EXPORT_PREFIX = "affinity-"
 read. Anything else a person drops in the folder is left alone."""
 
 
-def export_folder() -> Path:
-    return Path.home() / "Desktop" / EXPORT_FOLDER_NAME
+def export_folder(desktop: str | None = None) -> Path:
+    """``<Desktop>/FontHatch``. ``desktop`` is the Desktop as Affinity sees it
+    (``Application.userDesktopPath``), which isn't always ``~/Desktop`` —
+    Windows often moves it into OneDrive. Only a folder called Desktop inside
+    the home folder is accepted, so a request can't point FontHatch anywhere
+    else."""
+    home = Path.home().resolve()
+    if desktop:
+        candidate = Path(desktop).expanduser()
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = None
+        if (
+            resolved is not None
+            and candidate.is_absolute()
+            and resolved.name.lower() == "desktop"
+            and home in resolved.parents
+            and resolved.is_dir()
+        ):
+            return resolved / EXPORT_FOLDER_NAME
+        raise BadRequest(f"{desktop} isn't a Desktop folder in your home folder.")
+    return home / "Desktop" / EXPORT_FOLDER_NAME
 
 
 def ensure_export_folder(folder: Path | None = None) -> Path:
@@ -87,6 +115,43 @@ def _dpi(value: str | None) -> float | None:
     if not (0 < number <= _MAX_DPI):
         raise BadRequest(f"dpi must be between 0 and {_MAX_DPI:g}")
     return number
+
+
+def _char_ranges(value: str | None) -> list[tuple[int, int]] | None:
+    """``"3-8,12-15"`` -> ``[(3, 8), (12, 15)]`` (end exclusive)."""
+    if value in (None, ""):
+        return None
+    ranges = []
+    for part in value.split(","):
+        try:
+            begin, end = (int(v) for v in part.split("-"))
+        except ValueError:
+            raise BadRequest("chars must look like 3-8,12-15") from None
+        if begin < 0 or end < begin:
+            raise BadRequest("chars must look like 3-8,12-15")
+        ranges.append((begin, end))
+    return ranges
+
+
+def select_characters(outlines: list, ranges: list[tuple[int, int]]) -> list:
+    """The glyphs of ``outlines`` whose character is in ``ranges``, counting
+    non-space characters across all text runs in document order (see module
+    docstring). A ligature counts as its first character."""
+    offsets: dict[int, int] = {}
+    total = 0
+    kept = []
+    for glyph in outlines:
+        run = glyph.run
+        if id(run) not in offsets:
+            offsets[id(run)] = total
+            total += sum(1 for c in run.text if not c.isspace())
+        cluster = glyph.shaped_glyph.cluster if glyph.shaped_glyph is not None else 0
+        if cluster < len(run.text) and run.text[cluster].isspace():
+            continue  # a space: no ink, and not one of the counted characters
+        index = offsets[id(run)] + sum(1 for c in run.text[:cluster] if not c.isspace())
+        if any(begin <= index < end for begin, end in ranges):
+            kept.append(glyph)
+    return kept
 
 
 def _parser() -> etree.XMLParser:
@@ -129,14 +194,20 @@ def _strokes(lc: vpype.LineCollection | None, matrix) -> list[list[list[float]]]
     return out
 
 
-def hatch_export(path: Path, settings: dict | None, *, dpi: float | None = None) -> dict:
+def hatch_export(
+    path: Path,
+    settings: dict | None,
+    *,
+    dpi: float | None = None,
+    chars: list[tuple[int, int]] | None = None,
+) -> dict:
     """Hatches every text run in the exported SVG at ``path`` and returns the
     strokes, in its user units (see module docstring)::
 
         {"hatched": [[[x, y], ...], ...], "contour": [...],
          "viewbox": [x, y, w, h], "pen_width": <user units>,
          "color": "#rrggbb" | None, "contour_color": ...,
-         "page_mm": [w, h], "glyphs": <count>}
+         "page_mm": [w, h], "glyphs": <glyphs with ink>}
     """
     params: RenderParams = render_params_from_json(settings)
     data = _at_dpi(read_svg_file(path), dpi)
@@ -150,6 +221,8 @@ def hatch_export(path: Path, settings: dict | None, *, dpi: float | None = None)
         viewbox = _viewbox(root)
         matrix, width, height = root_viewport_matrix(root)
         outlines = extract_glyph_outlines(tmp)
+        if chars is not None:
+            outlines = select_characters(outlines, chars)
     finally:
         os.unlink(tmp)
 
@@ -169,7 +242,7 @@ def hatch_export(path: Path, settings: dict | None, *, dpi: float | None = None)
         "color": params.color,
         "contour_color": params.contour_color or params.color,
         "page_mm": [round(width / px_per_mm, 3), round(height / px_per_mm, 3)],
-        "glyphs": len(outlines),
+        "glyphs": sum(1 for g in outlines if g.polygon is not None and not g.polygon.is_empty),
     }
 
 
@@ -184,8 +257,9 @@ def hatch_request(query: dict, folder: Path | None = None) -> dict:
     if not isinstance(settings, dict):
         raise BadRequest("settings must be a JSON object")
     dpi = _dpi(query.get("dpi"))
+    chars = _char_ranges(query.get("chars"))
     try:
-        return hatch_export(path, settings, dpi=dpi)
+        return hatch_export(path, settings, dpi=dpi, chars=chars)
     finally:
         if path.name.startswith(EXPORT_PREFIX):
             path.unlink(missing_ok=True)
