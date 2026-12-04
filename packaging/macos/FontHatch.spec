@@ -6,7 +6,7 @@ from importlib import metadata
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 HERE = os.path.abspath(SPECPATH)  # noqa: F821 - provided by PyInstaller
-VERSION = os.environ.get("FONTHATCH_VERSION", "0.1.0")
+VERSION = os.environ.get("FONTHATCH_VERSION", "0.2.0")
 ICON = os.environ.get("FONTHATCH_ICON") or None
 
 datas = (

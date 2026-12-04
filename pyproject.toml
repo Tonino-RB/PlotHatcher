@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fonthatch"
-version = "0.1.0"
+version = "0.2.0"
 description = "Convert SVG text into pen-plotter hatch-filled outlines, built on vpype/vsketch"
 requires-python = ">=3.10"
 dependencies = [
